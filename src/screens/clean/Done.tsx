@@ -6,12 +6,13 @@ import RecycleBinCard from "../../components/RecycleBinCard";
 
 const Done: Component = () => {
   const s = appStore.state;
+  const inBin = () => s.cleanedToBin && !s.binEmptied;
   const removedAny = () => s.progress.deleted > 0;
 
   const title = () => {
     if (!removedAny()) return "Nothing was removed";
     if (s.stopping) return "Stopped early";
-    return s.cleanedToBin ? "Moved to the Recycle Bin" : "All done";
+    return inBin() ? "Moved to the Recycle Bin" : "All done";
   };
 
   const drives = createMemo(() =>
@@ -30,12 +31,12 @@ const Done: Component = () => {
       <Show when={removedAny()}>
         <Ring percent={100}>
           <BigBytes bytes={s.progress.reclaimedBytes} />
-          <div class="hint">{s.cleanedToBin ? "ready to free" : "freed"}</div>
+          <div class="hint">{inBin() ? "ready to free" : "freed"}</div>
         </Ring>
       </Show>
 
       <Show
-        when={removedAny() && !s.cleanedToBin}
+        when={removedAny() && !inBin()}
         fallback={
           <Show when={removedAny()}>
             <p class="lede">
@@ -49,7 +50,7 @@ const Done: Component = () => {
           {(d) => (
             <p class="lede">
               {d.mount} now has <b>{formatBytes(d.after)}</b> free
-              <Show when={d.before !== null}>
+              <Show when={d.before !== null && d.after - d.before > 50 * 1024 ** 2}>
                 , up from {formatBytes(d.before!)}
               </Show>
             </p>

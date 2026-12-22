@@ -138,6 +138,8 @@ export interface AppState {
   drivesBefore: DriveEntry[];
   /** Whether the most recent cleanup used the Recycle Bin. */
   cleanedToBin: boolean;
+  /** ... and the user has emptied it since. */
+  binEmptied: boolean;
   /** The user asked the running scan or cleanup to stop. */
   stopping: boolean;
   storage: StorageState;
@@ -206,6 +208,7 @@ function createAppStore() {
     progress: emptyProgress(),
     drivesBefore: [],
     cleanedToBin: true,
+    binEmptied: false,
     stopping: false,
     storage: { map: null, running: false, bytes: 0, files: 0, path: "" },
     stats: { ...DEFAULT_STATS },
@@ -613,13 +616,23 @@ function createAppStore() {
     try {
       const saved = await lastScan();
       if (!saved || state.report || state.phase !== "welcome") return;
-      if (saved.report.groups.length === 0) return;
+      if (
+        saved.report.groups.length === 0 &&
+        !saved.report.keptCheckouts?.length
+      ) {
+        return;
+      }
       adoptReport(saved.report);
       setState("scannedAt", saved.savedAt);
       setPhase("results");
     } catch (e) {
       console.error("loading the last scan failed", e);
     }
+  }
+
+  async function binWasEmptied() {
+    setState("binEmptied", true);
+    await hydrateDrives();
   }
 
   async function refreshRecycleBin() {
@@ -646,24 +659,14 @@ function createAppStore() {
     setState("stopping", false);
     setState("storage", { running: true, bytes: 0, files: 0, path: "" });
     const mounts = state.drives.filter((d) => d.readable).map((d) => d.mount);
-    // Progress restarts for each drive, so earlier drives are added on.
-    let done = { bytes: 0, files: 0 };
-    let last = { bytes: 0, files: 0 };
     try {
-      const map = await mapStorage(mounts, (p) => {
-        if (p.files < last.files) {
-          done = {
-            bytes: done.bytes + last.bytes,
-            files: done.files + last.files,
-          };
-        }
-        last = { bytes: p.bytes, files: p.files };
+      const map = await mapStorage(mounts, (p) =>
         setState("storage", {
-          bytes: done.bytes + p.bytes,
-          files: done.files + p.files,
+          bytes: p.bytes,
+          files: p.files,
           path: p.currentPath,
-        });
-      });
+        }),
+      );
       if (map) setState("storage", "map", map);
     } catch (e) {
       showProblem("Couldn't measure your drives", e);
@@ -726,7 +729,7 @@ function createAppStore() {
     discardScan = discard;
     setState("stopping", true);
     try {
-      await cancelWork();
+      await cancelWork(discard);
     } catch (e) {
       setState("stopping", false);
       showProblem("Couldn't stop", e);
@@ -775,7 +778,10 @@ function createAppStore() {
     beginClean(ids.length, toRecycleBin);
     try {
       setState("drivesBefore", await listDrives().catch(() => state.drives));
-      await deleteItems(ids, toRecycleBin, applyDeleteEvent);
+      // Starting the delete clears the stop flag, so an early Stop is kept here.
+      if (!state.stopping) {
+        await deleteItems(ids, toRecycleBin, applyDeleteEvent);
+      }
       const after = await listDrives().catch(() => null);
       if (after) setState("drives", after);
       setPhase("done");
@@ -815,6 +821,7 @@ function createAppStore() {
         s.reclaimedByDrive = {};
         s.progress.currentPath = "";
         s.cleanedToBin = toBin;
+        s.binEmptied = false;
         s.stopping = false;
         s.phase = "cleaning";
       }),
@@ -829,6 +836,8 @@ function createAppStore() {
         break;
       case "deleted":
         removed.add(event.data.id);
+        // Events may still trickle in after the command itself returned.
+        if (state.phase !== "cleaning") pruneReportAfterClean();
         setState(
           produce((s) => {
             s.progress.deleted += 1;
@@ -1001,6 +1010,7 @@ function createAppStore() {
     stop,
     hydrateLastReport,
     refreshRecycleBin,
+    binWasEmptied,
     hydrateStorage,
     runStorageMap,
     showProblem,

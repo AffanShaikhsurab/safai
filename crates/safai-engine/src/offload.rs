@@ -23,6 +23,10 @@ const KEEP_DIR: &str = ".safai-keep";
 const RESTORE_CMD: &str = "RESTORE.cmd";
 const RESTORE_SCRIPT: &str = "@echo off\r\nsafai restore \"%~dp0.\" & pause & exit /b\r\n";
 /// Holds the clone while it is being made. Worthless until it is complete.
+/// The project is renamed to this while its stub is checked. Not the name
+/// `delete` uses: a folder with that one is known to be safe to remove, while
+/// this one may still hold work that turns the offload down.
+const OFFLOADING: &str = ".safai-offloading";
 const RESTORING: &str = ".safai-restoring";
 /// The same folder once it is known to be complete. Its contents then move out
 /// one by one, so an interrupted restore must go on from here, not start over.
@@ -337,7 +341,7 @@ pub fn offload(path: &Path) -> Result<OffloadPlan, Vec<String>> {
         move |e: io::Error| vec![format!("{what}: {e}")]
     };
     let stub = sibling(path, ".safai-stub");
-    let old = sibling(path, ".safai-deleting");
+    let old = sibling(path, OFFLOADING);
     for p in [&stub, &old] {
         if p.exists() {
             return Err(vec![format!("{} already exists", p.display())]);
@@ -426,6 +430,12 @@ fn clone_recorded(path: &Path, fresh: &Path, manifest: &Manifest) -> Result<(), 
     Ok(())
 }
 
+/// Where the finished clone waits. Named after the commit, so nothing in that
+/// commit can have the same name.
+fn ready_dir(path: &Path, head: &str) -> PathBuf {
+    path.join(format!("{RESTORED}-{}", &head[..12]))
+}
+
 /// Bring an offloaded project back into its folder, on the commit and branch it
 /// was on. A restore that stops half way can simply be run again.
 pub fn restore(path: &Path) -> Result<Restored, String> {
@@ -442,7 +452,8 @@ pub fn restore(path: &Path) -> Result<Restored, String> {
         return Err("damaged manifest".into());
     }
     let fail = |e: io::Error| format!("could not finish restoring, run it again to go on: {e}");
-    let (fresh, ready) = (path.join(RESTORING), path.join(RESTORED));
+    let ready = ready_dir(path, &manifest.head);
+    let fresh = path.join(RESTORING);
     if !ready.exists() {
         if fresh.exists() {
             // Left by a restore that was interrupted; it is only ever a clone.
@@ -634,13 +645,14 @@ mod tests {
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "new");
         fs::remove_file(work.join("a.txt")).unwrap();
         // As if it had stopped after moving the first entry.
-        fs::rename(work.join(RESTORED).join(".git"), work.join(".git")).unwrap();
+        let ready = ready_dir(&work, &head);
+        fs::rename(ready.join(".git"), work.join(".git")).unwrap();
 
         restore(&work).unwrap();
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "a");
         assert_eq!(git(&work, &["rev-parse", "HEAD"]).unwrap(), head);
         assert_eq!(git(&work, &["status", "--porcelain"]).unwrap(), "?? apps/");
-        assert!(!work.join(RESTORED).exists() && !work.join(MANIFEST).exists());
+        assert!(!ready.exists() && !work.join(MANIFEST).exists());
     }
 
     #[test]
@@ -655,9 +667,10 @@ mod tests {
             git(&work, &["branch", "--show-current"]).unwrap(),
             "gone-online"
         );
-        for leftover in [MANIFEST, RESTORE_CMD, KEEP_DIR, RESTORING, RESTORED] {
+        for leftover in [MANIFEST, RESTORE_CMD, KEEP_DIR, RESTORING] {
             assert!(!work.join(leftover).exists(), "{leftover}");
         }
+        assert!(!ready_dir(&work, &head).exists());
     }
 
     /// A repository whose remote looks like a web address but is served from a
@@ -708,7 +721,7 @@ mod tests {
         for gone in [".git", "a.txt", "node_modules"] {
             assert!(!work.join(gone).exists(), "{gone}");
         }
-        assert!(!sibling(&work, ".safai-deleting").exists());
+        assert!(!sibling(&work, OFFLOADING).exists());
 
         restore(&work).unwrap();
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "a");

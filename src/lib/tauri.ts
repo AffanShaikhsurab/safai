@@ -36,9 +36,12 @@ export function scan(
   return invoke<ScanReport>("scan", { request, onEvent: channel });
 }
 
-/** Ask the scan, cleanup or storage check in flight to stop. */
-export function cancelWork(): Promise<void> {
-  return invoke<void>("cancel_scan");
+/**
+ * Ask the scan, cleanup or storage check in flight to stop. With `discard`, a
+ * scan's findings so far are thrown away instead of becoming the last results.
+ */
+export function cancelWork(discard: boolean): Promise<void> {
+  return invoke<void>("cancel_scan", { discard });
 }
 
 /** Dry-run: validate + size the selected items before any deletion. */

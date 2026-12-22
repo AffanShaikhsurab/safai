@@ -97,6 +97,7 @@ const Storage: Component = () => {
             type="button"
             class="btn"
             classList={{ primary: !s.storage.map }}
+            disabled={!s.drives.some((d) => d.readable)}
             onClick={() => void appStore.runStorageMap()}
           >
             {s.storage.map ? "Measure again" : "Measure my drives"}
@@ -169,8 +170,8 @@ const Storage: Component = () => {
                   </For>
                   <Show when={uncounted() > 1024 ** 3}>
                     <p class="hint pad">
-                      Plus about {formatBytes(uncounted())} Windows keeps private,
-                      such as restore points.
+                      About {formatBytes(uncounted())} isn't covered here: protected
+                      folders, restore points, or files added since.
                     </p>
                   </Show>
                 </div>

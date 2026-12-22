@@ -248,10 +248,15 @@ pub fn read_usage(dir: &Path) -> Option<Vec<UsageEntry>> {
 #[cfg(not(windows))]
 pub fn read_usage(dir: &Path) -> Option<Vec<UsageEntry>> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::read_dir(dir)
+    let entries = std::fs::read_dir(dir)
         .ok()?
-        .map(|entry| {
-            let entry = entry.ok()?;
+        // A listing that breaks off is no listing, but a file that vanished
+        // meanwhile must not hide the others.
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let entries = entries
+        .into_iter()
+        .filter_map(|entry| {
             let md = entry.metadata().ok()?; // does not follow links
             Some(UsageEntry {
                 name: entry.file_name(),
@@ -265,7 +270,8 @@ pub fn read_usage(dir: &Path) -> Option<Vec<UsageEntry>> {
                 },
             })
         })
-        .collect()
+        .collect();
+    Some(entries)
 }
 
 #[cfg(all(test, windows))]

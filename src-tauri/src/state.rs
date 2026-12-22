@@ -20,6 +20,8 @@ pub struct SafaiState {
     pub allowed_roots: Mutex<Vec<PathBuf>>,
     /// Shared cancellation flag checked by the running scan.
     pub cancel: Arc<AtomicBool>,
+    /// The scan being cancelled should be thrown away, not shown.
+    pub discard: AtomicBool,
     /// Last scan's items, keyed by their stable `id`.
     pub last_items: Mutex<HashMap<String, CleanupItem>>,
     /// The scan `last_items` came from, mirrored to `session_file`.
@@ -49,6 +51,7 @@ impl SafaiState {
         SafaiState {
             allowed_roots: Mutex::new(safai_rules::default_roots()),
             cancel: Arc::new(AtomicBool::new(false)),
+            discard: AtomicBool::new(false),
             last_items: Mutex::new(HashMap::new()),
             last_scan: Mutex::new(None),
             session_file: OnceLock::new(),

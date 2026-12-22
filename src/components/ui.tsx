@@ -159,6 +159,23 @@ export const Row: Component<{
   </div>
 );
 
+/**
+ * Arrow keys for a `role="radiogroup"`: move to the next option and pick it.
+ * Give each option `tabIndex` 0 when picked and -1 otherwise.
+ */
+export function radioKeys(e: KeyboardEvent & { currentTarget: HTMLElement }) {
+  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  const options = [
+    ...e.currentTarget.querySelectorAll<HTMLElement>("[role=radio]"),
+  ];
+  const at = options.indexOf(document.activeElement as HTMLElement);
+  const next = options[(at + step + options.length) % options.length];
+  next.focus();
+  next.click();
+}
+
 /** Big either/or choice with an explanation each. */
 export const Choice: Component<{
   on: boolean;
@@ -171,6 +188,7 @@ export const Choice: Component<{
     class="choice"
     role="radio"
     aria-checked={props.on}
+    tabIndex={props.on ? 0 : -1}
     onClick={props.onPick}
   >
     <span class="choice-dot" aria-hidden="true" />
@@ -311,6 +329,8 @@ export const Dialog: Component<{
   createEffect(() => {
     if (!el.open) el.showModal();
   });
+  // Closing, rather than just disappearing, hands focus back to the opener.
+  onCleanup(() => el.close());
   return (
     <dialog
       ref={el}

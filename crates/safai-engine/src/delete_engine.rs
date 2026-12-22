@@ -59,6 +59,8 @@ pub fn delete_path(path: &Path, to_recycle_bin: bool) -> DeleteOutcome {
             Ok(md) if md.is_dir() => remove_dir_all_robust(path),
             // `md` describes a link itself, so its target is never entered.
             Ok(_) => remove_file_robust(path),
+            // Something else removed it first, which is what we wanted.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         };
         return match result {
@@ -126,10 +128,12 @@ pub fn remove_dir_all_robust(path: &Path) -> io::Result<()> {
 /// A link is removed itself; what it points at stays.
 pub fn remove_file_robust(path: &Path) -> io::Result<()> {
     let work_path = to_extended_length(path);
-    if fs::symlink_metadata(&work_path)?.is_symlink() {
-        return remove_link(&work_path);
+    match fs::symlink_metadata(&work_path) {
+        Ok(md) if md.is_symlink() => remove_link(&work_path),
+        Ok(_) => remove_file_with_retry(&work_path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
-    remove_file_with_retry(&work_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -449,6 +453,14 @@ mod junction_tests {
 
     /// pnpm fills `node_modules` with junctions. Deleting such a tree must
     /// remove the links, succeed, and never touch what they point at.
+    #[test]
+    fn a_path_that_vanished_counts_as_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone");
+        assert!(matches!(delete_path(&gone, false), DeleteOutcome::Success));
+        assert!(remove_file_robust(&gone).is_ok());
+    }
+
     #[test]
     fn deletes_tree_containing_junctions_without_following_them() {
         let tmp = tempfile::tempdir().unwrap();

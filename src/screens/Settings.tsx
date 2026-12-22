@@ -9,6 +9,7 @@ import {
   Dialog,
   Disclosure,
   PageHead,
+  radioKeys,
   Row,
   Segmented,
   Toggle,
@@ -37,7 +38,7 @@ const Settings: Component = () => {
 
       <section>
         <h2>Look</h2>
-        <div class="themes" role="radiogroup" aria-label="Theme">
+        <div class="themes" role="radiogroup" onKeyDown={radioKeys} aria-label="Theme">
           <For each={THEMES}>
             {(theme) => (
               <button
@@ -45,6 +46,7 @@ const Settings: Component = () => {
                 class="theme"
                 role="radio"
                 aria-checked={s.theme === theme.id}
+                tabIndex={s.theme === theme.id ? 0 : -1}
                 onClick={() => appStore.setTheme(theme.id)}
               >
                 <span class={`swatch ${theme.id}`} aria-hidden="true">

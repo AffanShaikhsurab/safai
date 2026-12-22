@@ -28,7 +28,8 @@ const CHECK_CONCURRENCY: usize = 4;
 /// A checkout is renamed to this while it gets its last look, ...
 const CHECKING: &str = ".safai-checking";
 /// ... and to this once it is certain that it can go. A folder with this name
-/// next to a missing checkout is therefore always an unfinished delete.
+/// next to a missing checkout is therefore always an unfinished delete. Nothing
+/// else may use the name.
 const DELETING: &str = ".safai-deleting";
 
 // ---------------------------------------------------------------------------
@@ -117,6 +118,9 @@ pub fn check_deletion(item: &CleanupItem, roots: &[PathBuf]) -> Result<(), Strin
         return Err(reason);
     }
     if item.git.is_some() {
+        if is_unfinished_delete(path) {
+            return Ok(());
+        }
         // Large ignored files are compared in full only when deleting: this is
         // also what a preview waits for.
         return worktrees::revalidate(path, worktrees::Compare::Sampled).map(|_| ());
@@ -132,6 +136,12 @@ pub fn check_deletion(item: &CleanupItem, roots: &[PathBuf]) -> Result<(), Strin
     } else {
         Err("outside allowed roots".into())
     }
+}
+
+/// Was this checkout approved and partly deleted earlier? Only the rest of it
+/// is left then, under its own name.
+fn is_unfinished_delete(path: &Path) -> bool {
+    is_gone(path) && is_gone(&with_suffix(path, CHECKING)) && !is_gone(&with_suffix(path, DELETING))
 }
 
 /// Remove a git checkout. The folder is renamed first: that fails if any
@@ -192,13 +202,17 @@ fn try_delete_checkout(path: &Path, to_recycle_bin: bool) -> Result<DeleteOutcom
             ),
         });
     }
-    Ok(finish_checkout(&deleting, &checkout))
+    Ok(finish_checkout(&deleting, &checkout, false))
 }
 
 /// Delete what an approved checkout was renamed to, and only once that worked
 /// drop the repository's record of it.
-fn finish_checkout(deleting: &Path, checkout: &worktrees::Checkout) -> DeleteOutcome {
-    match delete_engine::delete_path(deleting, false) {
+fn finish_checkout(
+    deleting: &Path,
+    checkout: &worktrees::Checkout,
+    to_recycle_bin: bool,
+) -> DeleteOutcome {
+    match delete_engine::delete_path(deleting, to_recycle_bin) {
         DeleteOutcome::Success => {
             worktrees::forget(checkout);
             DeleteOutcome::Success
@@ -213,7 +227,7 @@ fn finish_checkout(deleting: &Path, checkout: &worktrees::Checkout) -> DeleteOut
 
 /// A checkout that isn't where it was: finish an earlier delete that stopped
 /// half way. `None` when there is nothing left of it.
-fn resume_checkout(item: &CleanupItem, path: &Path) -> Option<DeleteOutcome> {
+fn resume_checkout(item: &CleanupItem, path: &Path, to_recycle_bin: bool) -> Option<DeleteOutcome> {
     let git = item.git.as_ref()?;
     let checking = with_suffix(path, CHECKING);
     if !is_gone(&checking) {
@@ -231,7 +245,7 @@ fn resume_checkout(item: &CleanupItem, path: &Path) -> Option<DeleteOutcome> {
             path: path.to_path_buf(),
             kind: worktrees::CheckoutType::Orphan,
         });
-    Some(finish_checkout(&deleting, &checkout))
+    Some(finish_checkout(&deleting, &checkout, to_recycle_bin))
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +481,7 @@ pub fn delete_blocking(
             return Err(reason);
         }
         let outcome = if is_gone(path) {
-            resume_checkout(item, path).unwrap_or(DeleteOutcome::Success)
+            resume_checkout(item, path, to_recycle_bin).unwrap_or(DeleteOutcome::Success)
         } else {
             if let Err(reason) = delete_engine::preflight_check(path) {
                 return if is_gone(path) { Ok(()) } else { Err(reason) };
@@ -924,6 +938,19 @@ mod tests {
         )
     }
 
+    /// An offload that was turned down can leave unsaved work next to a missing
+    /// project. A delete must not take that for its own leftovers.
+    #[test]
+    fn a_stranded_offload_is_never_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, wt, item) = old_worktree(tmp.path());
+        let stranded = with_suffix(&wt, ".safai-offloading");
+        std::fs::rename(&wt, &stranded).unwrap();
+        assert!(check_deletion(&item, &[]).is_err());
+        delete_now(&item);
+        assert!(stranded.join("a.txt").exists());
+    }
+
     #[test]
     fn a_finished_worktree_goes_together_with_its_record() {
         let tmp = tempfile::tempdir().unwrap();
@@ -954,6 +981,8 @@ mod tests {
                 "{why}"
             );
             assert!(!is_gone(&repo.join(".git/worktrees/wt")), "record is kept");
+            // The preview must let the user try again.
+            assert_eq!(check_deletion(&item, &[]), Ok(()));
         }
         let rest = with_suffix(&wt, DELETING).join("node_modules");
         delete_engine::deny_delete(&rest, false);

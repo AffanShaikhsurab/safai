@@ -315,7 +315,7 @@ main {
 .btn .hint {
   font-weight: 400;
 }
-.btn:hover:not(:disabled) {
+.btn:hover:not(:disabled, .primary, .danger) {
   background: var(--panel-solid);
   border-color: var(--accent);
 }

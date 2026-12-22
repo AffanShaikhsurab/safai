@@ -10,7 +10,7 @@ import { appStore } from "../../state/store";
 import { categoryMeta } from "../../lib/categories";
 import { formatBytes } from "../../lib/format";
 import { previewDelete } from "../../lib/tauri";
-import { Choice, Dialog } from "../../components/ui";
+import { Choice, Dialog, radioKeys } from "../../components/ui";
 
 /** The last step before anything is removed: what, how much, and where to. */
 const Confirm: Component<{ onClose: () => void }> = (props) => {
@@ -130,7 +130,7 @@ const Confirm: Component<{ onClose: () => void }> = (props) => {
         </details>
       </Show>
 
-      <div class="choices" role="radiogroup" aria-label="Where removed files go">
+      <div class="choices" role="radiogroup" onKeyDown={radioKeys} aria-label="Where removed files go">
         <Choice
           on={toBin()}
           title="Move to Recycle Bin"

@@ -16,7 +16,7 @@ const RecycleBinCard: Component = () => {
     setBusy(true);
     try {
       await emptyRecycleBin();
-      await appStore.hydrateDrives();
+      await appStore.binWasEmptied();
     } catch (e) {
       appStore.showProblem("Couldn't empty the Recycle Bin", e);
     } finally {

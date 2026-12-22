@@ -52,6 +52,7 @@ pub async fn scan(
 
     // Fresh run: clear any stale cancellation, then hand a clone to the worker.
     state.cancel.store(false, Ordering::SeqCst);
+    state.discard.store(false, Ordering::SeqCst);
     let cancel = state.cancel.clone();
 
     // Validate the scope and derive every root before touching disk. This is
@@ -77,8 +78,11 @@ pub async fn scan(
     report.warnings.extend(prepared.warnings.iter().cloned());
 
     // Populate the id → item map and the deletion scope together. The activity
-    // gate is still held, so no delete can observe half of this update.
-    engine::commit_scan(&state, &prepared, &report);
+    // gate is still held, so no delete can observe half of this update. A scan
+    // the user threw away leaves the previous results in place.
+    if !state.discard.load(Ordering::SeqCst) {
+        engine::commit_scan(&state, &prepared, &report);
+    }
 
     Ok(report)
 }
@@ -88,8 +92,10 @@ pub async fn scan(
 // -------------------------------------------------------------------------
 
 /// Flip the shared cancel flag; the running scan observes it and winds down.
+/// With `discard`, what a scan found so far is dropped instead of kept.
 #[tauri::command]
-pub fn cancel_scan(state: State<'_, SafaiState>) {
+pub fn cancel_scan(discard: bool, state: State<'_, SafaiState>) {
+    state.discard.store(discard, Ordering::SeqCst);
     state.cancel.store(true, Ordering::SeqCst);
 }
 
@@ -371,12 +377,24 @@ pub async fn map_storage(
         })
         .collect();
 
+    if roots.is_empty() {
+        return Err(SafaiError::Other("no drive to measure".to_string()));
+    }
+
     let reports = tauri::async_runtime::spawn_blocking(move || {
         let mut reports = Vec::new();
+        // The mapper counts per drive; the UI shows one running total.
+        let (mut bytes, mut files) = (0, 0);
         for root in &roots {
-            let mut report = map_usage_with_progress(root, &cancel, &|progress| {
+            let last = Mutex::new((0, 0));
+            let mut report = map_usage_with_progress(root, &cancel, &|mut progress| {
+                *last.lock().unwrap() = (progress.bytes, progress.files);
+                progress.bytes += bytes;
+                progress.files += files;
                 let _ = on_progress.send(progress);
             });
+            bytes += report.counted_bytes;
+            files += last.into_inner().unwrap().1;
             if cancel.load(Ordering::SeqCst) {
                 return None;
             }

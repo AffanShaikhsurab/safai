@@ -24,6 +24,7 @@ import {
   Choice,
   Disclosure,
   PageHead,
+  radioKeys,
   Row,
   Segmented,
   Toggle,
@@ -155,7 +156,7 @@ const Controls: Component<{ status: AutomationStatus }> = (props) => {
 
       <section>
         <h2>When it finds something</h2>
-        <div class="choices" role="radiogroup" aria-label="When it finds something">
+        <div class="choices" role="radiogroup" onKeyDown={radioKeys} aria-label="When it finds something">
           <Choice
             on={!cfg().autoClean}
             title="Tell me"

@@ -227,9 +227,12 @@ const Results: Component = () => {
   const drives = createMemo(() =>
     s.report ? perDriveTotals(s.report.groups.flatMap((g) => g.items)) : [],
   );
+  // A cleanup can take the last finding off the chosen drive.
+  const drive = () =>
+    drives().some((d) => d.mount === s.driveFilter) ? s.driveFilter : null;
   const sections = createMemo(() =>
     s.report
-      ? buildReview(s.report, s.driveFilter, Math.floor(Date.now() / 1000))
+      ? buildReview(s.report, drive(), Math.floor(Date.now() / 1000))
       : [],
   );
   const kept = () => s.report?.keptCheckouts ?? [];
@@ -243,7 +246,7 @@ const Results: Component = () => {
         fallback={
           <PageHead
             title="Nothing to clean up"
-            lede="Your drives are tidy. The Storage page shows what else is using space."
+            lede="No leftovers that are safe to remove. The Storage page shows what else is using space."
           >
             <button type="button" class="btn" onClick={appStore.reset}>
               Scan again
@@ -291,49 +294,51 @@ const Results: Component = () => {
                 .filter((d) => d.mount)
                 .map((d) => ({ value: d.mount, label: d.mount as string })),
             ]}
-            value={s.driveFilter}
+            value={drive()}
             onChange={appStore.setDriveFilter}
           />
         </Show>
 
         <For each={sections()}>{(section) => <Section section={section} />}</For>
+      </Show>
 
-        <Show when={kept().length > 0}>
-          <Disclosure
-            title={`${kept().length} repo cop${
-              kept().length === 1 ? "y" : "ies"
-            } kept because of unsaved work`}
-            hint="Worth a look: some of this work may exist only on this PC."
-          >
-            <PagedList items={kept()}>
-              {(checkout) => (
-                <div class="item">
-                  <div class="item-text">
-                    <div class="path" title={checkout.path}>
-                      <bdi>{checkout.path}</bdi>
-                    </div>
-                    <div class="hint">{checkout.reasons.join(", ")}</div>
+      <Show when={kept().length > 0}>
+        <Disclosure
+          title={`${kept().length} repo cop${
+            kept().length === 1 ? "y" : "ies"
+          } kept because of unsaved work`}
+          hint="Worth a look: some of this work may exist only on this PC."
+        >
+          <PagedList items={kept()}>
+            {(checkout) => (
+              <div class="item">
+                <div class="item-text">
+                  <div class="path" title={checkout.path}>
+                    <bdi>{checkout.path}</bdi>
                   </div>
-                  <Reveal path={checkout.path} />
+                  <div class="hint">{checkout.reasons.join(", ")}</div>
                 </div>
-              )}
-            </PagedList>
-          </Disclosure>
-        </Show>
+                <Reveal path={checkout.path} />
+              </div>
+            )}
+          </PagedList>
+        </Disclosure>
+      </Show>
 
-        <Show when={(s.report?.warnings.length ?? 0) > 0}>
-          <Disclosure
-            title="Some places couldn't be checked"
-            hint={`${s.report!.warnings.length} note${
-              s.report!.warnings.length === 1 ? "" : "s"
-            } from the scan`}
-          >
-            <For each={s.report!.warnings}>
-              {(warning) => <p class="hint">{warning}</p>}
-            </For>
-          </Disclosure>
-        </Show>
+      <Show when={(s.report?.warnings.length ?? 0) > 0}>
+        <Disclosure
+          title="Some places couldn't be checked"
+          hint={`${s.report!.warnings.length} note${
+            s.report!.warnings.length === 1 ? "" : "s"
+          } from the scan`}
+        >
+          <For each={s.report!.warnings}>
+            {(warning) => <p class="hint">{warning}</p>}
+          </For>
+        </Disclosure>
+      </Show>
 
+      <Show when={sections().length > 0}>
         <div class="commit" data-on={appStore.selectedCount() > 0}>
           <span>
             <b>{formatBytes(appStore.reclaimableSelectedBytes())}</b>
@@ -341,7 +346,7 @@ const Results: Component = () => {
               {" "}
               in {appStore.selectedCount()} item
               {appStore.selectedCount() === 1 ? "" : "s"}
-              <Show when={s.driveFilter}> across all drives</Show>
+              <Show when={drive()}> across all drives</Show>
             </span>
           </span>
           <button
