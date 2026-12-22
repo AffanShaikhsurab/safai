@@ -774,7 +774,7 @@ pub fn inspect_all(checkouts: &[Checkout], cancel: &AtomicBool) -> Vec<Inspected
 
     let clones: Vec<(&Checkout, String)> = checkouts
         .par_iter()
-        .filter(|c| c.kind == CheckoutType::Clone)
+        .filter(|c| c.kind == CheckoutType::Clone && !cancel.load(Ordering::Relaxed))
         .filter_map(|c| {
             let url = remote_urls(&c.path).into_iter().next()?;
             Some((c, normalize_url(&url)))
