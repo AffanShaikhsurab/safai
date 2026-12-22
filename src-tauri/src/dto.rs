@@ -87,3 +87,11 @@ pub struct RuleInfo {
     /// fixed known path.
     pub pattern_based: bool,
 }
+
+/// Contents of the Recycle Bin across every drive.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleBin {
+    pub bytes: u64,
+    pub items: u64,
+}

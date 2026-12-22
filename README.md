@@ -39,12 +39,14 @@ break a project. Most people just... don't. Until the disk is full.
 Safai scans the places developer junk actually hides and shows you a clear,
 sorted picture of what you can get back:
 
-- **📊 See where your space went** — a clean dashboard with your drive usage,
-  a breakdown by category, and how much you've reclaimed over time.
+- **📊 See where your space went** — the **Storage** page maps every drive by what
+  the files are: apps, projects, caches, photos, phone backups and more. Click a
+  block to see its largest folders. It only reads, never deletes.
 - **🔍 One-click scan** — finds package-manager caches, `node_modules` and build
   outputs, editor/app data, temp files, downloaded models, and any other large
-  folders — for *any* toolchain, not just a hard-coded few. Pick one drive or
-  several; results are grouped by category and filterable by drive.
+  folders — for *any* toolchain, not just a hard-coded few. Results are sorted by
+  the question you actually have: **safe to remove**, **projects you haven't used
+  lately**, **check first**, and **be careful**.
 - **🌿 Finished worktrees and spare clones** — coding agents leave a checkout
   behind for every task. Safai finds them on every drive and offers only those it
   can show lose nothing: no uncommitted or untracked files, no unpushed work, and
@@ -57,7 +59,7 @@ sorted picture of what you can get back:
   choose permanent deletion. Guardrails stop anything outside your own folders
   from ever being touched.
 - **⏹️ Stop whenever** — happy with what you've found mid-scan? Hit **Stop** and
-  review exactly what's there so far.
+  review what's there so far. Cleanups can be stopped too.
 - **🔔 Get notified** — kick off a scan or cleanup and walk away; Safai pings you
   when it's done.
 - **🤖 Or never think about it again** — turn on **Automation** and Safai keeps
@@ -65,15 +67,8 @@ sorted picture of what you can get back:
   threshold you pick. Choose *scan and tell me*, or pre-approve specific safe
   caches and let it reclaim them on its own. It waits until you're idle and on
   power, and runs at background I/O priority so you never feel it.
-- **🌌 Made to look at** — three themes, and two of them are genuinely different
-  apps rather than palette swaps:
-  - **Nebula** — a pixel-art night sky rendered on canvas. Real starfields, a
-    rare comet, a dark horizon. Content sits in a centred column so the sky has
-    room to be seen.
-  - **Void** — the same sky with the colour drained out. Charcoal, no blue.
-  - **Pulsar** — an instrument panel instead. Metric strip, a proportional disk
-    treemap, and a dense sortable table. For when you want the numbers, not the
-    atmosphere.
+- **🌌 Made to look at** — three themes: **Nebula** (a pixel-art night sky),
+  **Void** (the same sky without the blue) and **Pulsar** (plain, no background).
 
 ## How it helps
 
@@ -197,24 +192,28 @@ The installer is produced under `src-tauri/target/release/bundle/`.
 
 ## Using Safai
 
-1. **Scan** — open **Clean**, tick the drives you want (and optionally add
-   folders), pick Quick or Deep, and hit scan. Quick finds known caches and
-   project folders; Deep also measures large folders on the selected drives.
-2. **Review** — findings are grouped into collapsible sections, sorted biggest
-   first, with a drive tag and a per-drive filter. Flip a whole section on, or
-   cherry-pick items. Safe items start selected; **Caution** items never do.
-3. **Clean** — choose **Recycle Bin** (default, recoverable) or **Permanent**,
-   confirm the preview, and Safai does the rest. Done reports reclaimed space
-   per drive.
+1. **Scan** — on **Clean up**, tick your drives and press **Scan**. *Scan options*
+   adds extra folders, or a thorough scan that also measures large folders Safai
+   doesn't recognise.
+2. **Review** — what's safe is already ticked. Open any line to see the exact
+   folders, what they are, and when they last changed.
+3. **Remove** — choose **Recycle Bin** (you can undo it; the space comes back when
+   you empty the bin) or **Delete permanently** (frees the space right away).
+   Safai re-checks every item first and tells you what it left alone, and why.
 
-Your reclaimed total and history live on the **Overview**.
+Your last results are still there, and still usable, after a restart.
 
-### Themes
+### Look
 
-**Settings → Appearance.** Nebula and Void share one layout; Pulsar uses a
-different one entirely. Under the two sky themes you can also tune the starfield
-— comet frequency, star density, pixel size, the horizon ridge, and motion (which
-always defers to your system's reduce-motion setting).
+**Settings → Look.** With the two sky themes you can also tune the comets, stars,
+pixel size, horizon and movement. Movement always follows your system's
+reduce-motion setting.
+
+### Work on the interface
+
+`npm run dev` opens the interface in a normal browser with sample data, so you can
+change a screen without building the app. Add `?empty`, `?fail` or `?slow` to the
+address to see those states.
 
 ---
 

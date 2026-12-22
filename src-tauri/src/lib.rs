@@ -25,6 +25,7 @@ mod dto;
 mod engine;
 mod error;
 mod schedule;
+mod session;
 mod state;
 mod tray;
 mod winsys;
@@ -62,7 +63,11 @@ pub fn run() {
         .setup(|app| {
             // Seed managed state (allow-list from default roots, cancel flag,
             // empty last-scan map, activity gate).
-            app.manage(SafaiState::new());
+            let state = SafaiState::new();
+            if let Ok(dir) = app.path().app_data_dir() {
+                state.restore_scan(dir.join(session::FILE_NAME));
+            }
+            app.manage(state);
 
             // Tray first: the scheduler's status pushes refresh it, so it has
             // to exist before the tick loop starts.
@@ -115,7 +120,12 @@ pub fn run() {
             run_automation_now,
             stop_automation,
             set_ui_engaged,
-            hide_to_tray
+            hide_to_tray,
+            last_scan,
+            recycle_bin,
+            empty_recycle_bin,
+            map_storage,
+            last_storage_map
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

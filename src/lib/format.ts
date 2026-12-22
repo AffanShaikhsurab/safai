@@ -6,7 +6,7 @@ const GB = MB * 1024;
 const TB = GB * 1024;
 
 /**
- * Human-readable byte size, e.g. 0 B, 512 B, 3.4 KB, 12.0 MB, 1.25 GB.
+ * Human-readable byte size, e.g. 0 B, 512 B, 3.4 KB, 12.0 MB, 1.3 GB.
  * Uses binary units (1 KB = 1024 B) to match on-disk sizes.
  */
 export function formatBytes(n: number): string {
@@ -14,7 +14,7 @@ export function formatBytes(n: number): string {
   if (n < KB) return `${Math.round(n)} B`;
   if (n < MB) return `${(n / KB).toFixed(1)} KB`;
   if (n < GB) return `${(n / MB).toFixed(1)} MB`;
-  if (n < TB) return `${(n / GB).toFixed(2)} GB`;
+  if (n < TB) return `${(n / GB).toFixed(1)} GB`;
   return `${(n / TB).toFixed(2)} TB`;
 }
 

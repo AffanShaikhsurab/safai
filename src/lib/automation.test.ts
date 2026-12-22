@@ -52,27 +52,31 @@ const DAY = 24 * HOUR;
 
 describe("isUiEngaged", () => {
   it("treats a live scan or cleanup as engaged from any view", () => {
-    expect(isUiEngaged("scanning", "clean")).toBe(true);
-    expect(isUiEngaged("scanning", "dashboard")).toBe(true);
-    expect(isUiEngaged("cleaning", "settings")).toBe(true);
+    expect(isUiEngaged("scanning", "clean", false)).toBe(true);
+    expect(isUiEngaged("scanning", "storage", false)).toBe(true);
+    expect(isUiEngaged("cleaning", "settings", false)).toBe(true);
   });
 
   it("treats the results screen as engaged only while it is on screen", () => {
-    expect(isUiEngaged("results", "clean")).toBe(true);
+    expect(isUiEngaged("results", "clean", true)).toBe(true);
   });
 
   // The regression this guards: if `results` counted as engaged everywhere,
   // nothing would ever clear it (no phase transition happens on its own) and
   // automation would defer forever after the user's first scan.
   it("releases the gate once the user navigates away from results", () => {
-    expect(isUiEngaged("results", "dashboard")).toBe(false);
-    expect(isUiEngaged("results", "automation")).toBe(false);
-    expect(isUiEngaged("results", "settings")).toBe(false);
+    expect(isUiEngaged("results", "storage", true)).toBe(false);
+    expect(isUiEngaged("results", "automation", true)).toBe(false);
+    expect(isUiEngaged("results", "settings", true)).toBe(false);
+  });
+
+  it("releases the gate when nobody has used the window for a while", () => {
+    expect(isUiEngaged("results", "clean", false)).toBe(false);
   });
 
   it("treats idle phases as not engaged", () => {
-    expect(isUiEngaged("welcome", "clean")).toBe(false);
-    expect(isUiEngaged("done", "clean")).toBe(false);
+    expect(isUiEngaged("welcome", "clean", true)).toBe(false);
+    expect(isUiEngaged("done", "clean", true)).toBe(false);
   });
 });
 

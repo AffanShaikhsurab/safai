@@ -9,20 +9,24 @@
 //!   * move heavy work off the async runtime via `spawn_blocking`,
 //!   * and marshal results into the DTOs.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 
+use safai_rules::usage::{map_usage_with_progress, UsageProgress};
 use safai_rules::{CleanupItem, ScanEvent};
 
 use crate::dto::{
-    DeleteEvent, DeletePlan, DeleteReport, DriveEntry, DriveInfo, RuleInfo, ToolInfo,
+    DeleteEvent, DeletePlan, DeleteReport, DriveEntry, DriveInfo, RecycleBin, RuleInfo, ToolInfo,
 };
 use crate::engine::{self, drive_mount, normalize_slashes};
 use crate::error::{Result, SafaiError};
 use crate::schedule::{self, AutomationStatus, ScheduleConfig};
+use crate::session::SavedScan;
 use crate::state::SafaiState;
 use crate::winsys;
 
@@ -99,8 +103,12 @@ pub fn cancel_scan(state: State<'_, SafaiState>) {
 #[tauri::command]
 pub async fn preview_delete(ids: Vec<String>, state: State<'_, SafaiState>) -> Result<DeletePlan> {
     let roots = state.allowed_roots.lock().unwrap().clone();
-    let map = state.last_items.lock().unwrap();
-    Ok(engine::preview_delete(&ids, &map, &roots))
+    let map = state.last_items.lock().unwrap().clone();
+    // Checking git checkouts takes seconds, so neither the lock nor the async
+    // runtime may be held while it happens.
+    tauri::async_runtime::spawn_blocking(move || engine::preview_delete(&ids, &map, &roots))
+        .await
+        .map_err(|e| SafaiError::Other(format!("preview task join error: {e}")))
 }
 
 // -------------------------------------------------------------------------
@@ -137,14 +145,21 @@ pub async fn delete(
             .collect()
     };
 
+    let removed: Arc<Mutex<HashSet<String>>> = Arc::default();
+    let sink_removed = removed.clone();
     let report = tauri::async_runtime::spawn_blocking(move || {
         let sink = move |ev: DeleteEvent| {
+            if let DeleteEvent::Deleted { id, .. } = &ev {
+                sink_removed.lock().unwrap().insert(id.clone());
+            }
             let _ = on_event.send(ev);
         };
         engine::delete_blocking(resolved, &roots, to_recycle_bin, &cancel, &sink)
     })
     .await
-    .map_err(|e| SafaiError::Other(format!("delete task join error: {e}")))?;
+    .map_err(|e| SafaiError::Other(format!("delete task join error: {e}")));
+    state.forget_items(&removed.lock().unwrap());
+    let report = report?;
 
     Ok(report)
 }
@@ -296,4 +311,105 @@ pub fn hide_to_tray(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
+}
+
+/// The newest scan, from this session or an earlier one.
+#[tauri::command]
+pub fn last_scan(state: State<'_, SafaiState>) -> Option<SavedScan> {
+    state.last_scan()
+}
+
+/// What the Recycle Bin holds. `None` when Windows won't say.
+#[tauri::command]
+pub async fn recycle_bin() -> Option<RecycleBin> {
+    tauri::async_runtime::spawn_blocking(winsys::recycle_bin)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Permanently empty the Recycle Bin. The UI asks first.
+#[tauri::command]
+pub async fn empty_recycle_bin(state: State<'_, SafaiState>) -> Result<()> {
+    let _hold = state
+        .try_acquire()
+        .ok_or_else(|| SafaiError::Other("a scan or cleanup is already running".to_string()))?;
+    tauri::async_runtime::spawn_blocking(winsys::empty_recycle_bin)
+        .await
+        .map_err(|e| SafaiError::Other(format!("recycle bin task join error: {e}")))?
+        .map_err(SafaiError::Other)
+}
+
+/// Folders listed per category on the Storage screen.
+const MAP_FOLDERS: usize = 30;
+
+/// Measure what fills each of `drives`. Read-only, one drive after another.
+///
+/// Returns `null` when the user stopped it: a partial map would show wrong
+/// totals as if they were right.
+#[tauri::command]
+pub async fn map_storage(
+    drives: Vec<String>,
+    on_progress: Channel<UsageProgress>,
+    state: State<'_, SafaiState>,
+    app: AppHandle,
+) -> Result<Option<serde_json::Value>> {
+    let _hold = state
+        .try_acquire()
+        .ok_or_else(|| SafaiError::Other("a scan or cleanup is already running".to_string()))?;
+    state.cancel.store(false, Ordering::SeqCst);
+    let cancel = state.cancel.clone();
+
+    // Only real fixed drives, never an arbitrary path from the UI.
+    let roots: Vec<PathBuf> = winsys::fixed_drives()
+        .into_iter()
+        .filter(|root| {
+            let mount = safai_rules::mount_key(root);
+            drives
+                .iter()
+                .any(|d| safai_rules::normalize_mount(d).is_some_and(|m| Some(m) == mount))
+        })
+        .collect();
+
+    let reports = tauri::async_runtime::spawn_blocking(move || {
+        let mut reports = Vec::new();
+        for root in &roots {
+            let mut report = map_usage_with_progress(root, &cancel, &|progress| {
+                let _ = on_progress.send(progress);
+            });
+            if cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            for group in &mut report.groups {
+                group.folders.truncate(MAP_FOLDERS);
+            }
+            reports.push(report);
+        }
+        Some(reports)
+    })
+    .await
+    .map_err(|e| SafaiError::Other(format!("storage map task join error: {e}")))?;
+
+    let Some(reports) = reports else {
+        return Ok(None);
+    };
+    let map = serde_json::json!({
+        "savedAt": schedule::config::now_secs(),
+        "drives": reports,
+    });
+    if let Some(file) = storage_map_file(&app) {
+        let _ = crate::session::write_json(&file, &map);
+    }
+    Ok(Some(map))
+}
+
+/// The map from the last time it was measured, if any.
+#[tauri::command]
+pub fn last_storage_map(app: AppHandle) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(storage_map_file(&app)?).ok()?).ok()
+}
+
+fn storage_map_file(app: &AppHandle) -> Option<PathBuf> {
+    use tauri::Manager;
+    Some(app.path().app_data_dir().ok()?.join("storage-map.json"))
 }

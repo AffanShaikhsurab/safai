@@ -36,6 +36,20 @@ pub fn resolve_ids(
         .collect();
     let cats = parse_categories(categories)?;
     let tier_set = parse_tiers(tiers)?;
+    // `--rule "$UNSET"` must not turn into "everything".
+    for (flag, given, kept) in [
+        ("--rule", rules.len(), rule_set.len()),
+        ("--category", categories.len(), cats.len()),
+        ("--tier", tiers.len(), tier_set.len()),
+    ] {
+        if given > 0 && kept == 0 {
+            return Err(CliError::new(
+                "empty_selector",
+                format!("{flag} was given without a value"),
+                2,
+            ));
+        }
+    }
 
     let mut matched: Vec<String> = session
         .items
@@ -216,6 +230,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids, vec!["bd".to_string(), "nm".to_string()]);
+    }
+
+    #[test]
+    fn a_blank_selector_never_means_everything() {
+        let sess = session_with(vec![item(
+            "a",
+            "node-modules",
+            Category::BuildArtifact,
+            SafetyTier::Safe,
+        )]);
+        let blank = [" ".to_string(), String::new()];
+        let safe = ["safe".to_string()];
+        assert!(resolve_ids(&sess, &[], &blank, &[], &[]).is_err());
+        assert!(resolve_ids(&sess, &[], &[], &blank, &safe).is_err());
+        assert!(resolve_ids(&sess, &[], &[], &[], &blank).is_err());
     }
 
     #[test]

@@ -13,13 +13,23 @@ use std::collections::HashMap;
 use safai_rules::worktrees;
 use safai_rules::{run_scan, CleanupItem, SafetyTier, ScanConfig, ScanEvent, ScanReport};
 
-use crate::delete::{DeleteEvent, DeletePlan, DeletePlanItem, DeleteReport};
+use crate::delete::{DeleteEvent, DeletePlan, DeletePlanItem, DeleteReport, SkippedDetail};
 use crate::delete_engine::{self, DeleteOutcome};
 
 /// Maximum number of items deleted concurrently. Capped low on purpose: past
 /// ~4 in-flight deletions the disk is the bottleneck and extra threads only
 /// add seek pressure (badly so on spinning disks).
 const DELETE_CONCURRENCY: usize = 4;
+
+/// Items checked at once for a preview. Each git checkout costs a dozen short
+/// git processes, so more would only make the disk seek.
+const CHECK_CONCURRENCY: usize = 4;
+
+/// A checkout is renamed to this while it gets its last look, ...
+const CHECKING: &str = ".safai-checking";
+/// ... and to this once it is certain that it can go. A folder with this name
+/// next to a missing checkout is therefore always an unfinished delete.
+const DELETING: &str = ".safai-deleting";
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -63,6 +73,32 @@ pub fn drive_mount(path: &Path) -> String {
     normalize_slashes(&path.to_string_lossy())
 }
 
+/// Why nothing at `path` can be judged right now: its drive is gone (a USB
+/// disk that was unplugged or dropped off the bus). Without this, everything
+/// on such a drive would look as if it had already been deleted.
+fn drive_missing(path: &Path) -> Option<String> {
+    let root = path.ancestors().last()?;
+    if root.as_os_str().is_empty() || std::fs::metadata(root).is_ok() {
+        return None;
+    }
+    Some(format!(
+        "drive {} is no longer connected",
+        drive_mount(path)
+    ))
+}
+
+/// Is there nothing at `path`? A dangling link still counts as something, and
+/// so does anything we are not allowed to look at.
+fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
 /// The deletion guardrail for one item.
 ///
 /// An item must be inside an allow-listed root **or** be a dev-project
@@ -77,8 +113,13 @@ pub fn drive_mount(path: &Path) -> String {
 /// working in one since the scan. `Err` says why the item must stay.
 pub fn check_deletion(item: &CleanupItem, roots: &[PathBuf]) -> Result<(), String> {
     let path = Path::new(&item.path);
+    if let Some(reason) = drive_missing(path) {
+        return Err(reason);
+    }
     if item.git.is_some() {
-        return worktrees::revalidate(path).map(|_| ());
+        // Large ignored files are compared in full only when deleting: this is
+        // also what a preview waits for.
+        return worktrees::revalidate(path, worktrees::Compare::Sampled).map(|_| ());
     }
     if item.dev.is_some() {
         return match safai_rules::dev::revalidate(path) {
@@ -95,33 +136,102 @@ pub fn check_deletion(item: &CleanupItem, roots: &[PathBuf]) -> Result<(), Strin
 
 /// Remove a git checkout. The folder is renamed first: that fails if any
 /// program has something open inside it, so a checkout in use is left whole
-/// rather than half deleted.
+/// rather than half deleted. Renamed, it is judged once more, now that nobody
+/// can add work to it, and put back if anything turned up.
 fn delete_checkout(path: &Path, to_recycle_bin: bool) -> DeleteOutcome {
-    let checkout = match worktrees::revalidate(path) {
-        Ok(c) => c,
-        Err(reason) => return DeleteOutcome::Error(reason),
-    };
-    if checkout.kind == worktrees::CheckoutType::Clone {
-        if let Err(reason) = crate::offload::verify_online(path) {
-            return DeleteOutcome::Error(reason);
-        }
+    match try_delete_checkout(path, to_recycle_bin) {
+        Ok(outcome) => outcome,
+        Err(reason) => DeleteOutcome::Error(reason),
     }
+}
+
+fn try_delete_checkout(path: &Path, to_recycle_bin: bool) -> Result<DeleteOutcome, String> {
+    let submodules = worktrees::submodules(path).ok_or("git could not read its submodules")?;
+    // Whatever is judged in full after the rename needs only a quick look now.
+    let judged_later = !to_recycle_bin && submodules.is_empty();
+    let compare = if judged_later {
+        worktrees::Compare::Sampled
+    } else {
+        worktrees::Compare::Full
+    };
+    let checkout = worktrees::revalidate(path, compare)?;
+    if checkout.kind == worktrees::CheckoutType::Clone {
+        crate::offload::verify_online(path)?;
+    }
+    crate::offload::verify_submodules_online(path, &submodules)?;
     if to_recycle_bin {
         // Keep git's record, so that restoring from the bin just works.
-        return delete_engine::delete_path(path, true);
+        return Ok(delete_engine::delete_path(path, true));
     }
-    let mut doomed = path.as_os_str().to_owned();
-    doomed.push(".safai-deleting");
-    let doomed = PathBuf::from(doomed);
-    if doomed.exists() {
-        return DeleteOutcome::Error(format!("{} already exists", doomed.display()));
+
+    let (checking, deleting) = (with_suffix(path, CHECKING), with_suffix(path, DELETING));
+    for p in [&checking, &deleting] {
+        if !is_gone(p) {
+            return Err(format!("{} already exists", p.display()));
+        }
     }
-    if let Err(e) = std::fs::rename(path, &doomed) {
-        return DeleteOutcome::Error(format!("in use by another program ({e})"));
+    std::fs::rename(path, &checking).map_err(|e| format!("in use by another program ({e})"))?;
+    let renamed = worktrees::Checkout {
+        path: checking.clone(),
+        kind: checkout.kind.clone(),
+    };
+    let found = worktrees::risks_after_rename(&renamed, false, !submodules.is_empty());
+    let blocked = if found.is_empty() {
+        std::fs::rename(&checking, &deleting)
+            .err()
+            .map(|e| format!("in use by another program ({e})"))
+    } else {
+        Some(found.join("; "))
+    };
+    if let Some(reason) = blocked {
+        return Err(match std::fs::rename(&checking, path) {
+            Ok(()) => reason,
+            Err(e) => format!(
+                "{reason}. It is untouched but now at {}, because it could not be renamed back ({e})",
+                checking.display()
+            ),
+        });
     }
-    let outcome = delete_engine::delete_path(&doomed, false);
-    worktrees::forget(&checkout);
-    outcome
+    Ok(finish_checkout(&deleting, &checkout))
+}
+
+/// Delete what an approved checkout was renamed to, and only once that worked
+/// drop the repository's record of it.
+fn finish_checkout(deleting: &Path, checkout: &worktrees::Checkout) -> DeleteOutcome {
+    match delete_engine::delete_path(deleting, false) {
+        DeleteOutcome::Success => {
+            worktrees::forget(checkout);
+            DeleteOutcome::Success
+        }
+        DeleteOutcome::Error(e) => DeleteOutcome::Error(format!(
+            "partly deleted: {e}. The rest is in {}; delete it again to finish",
+            deleting.display()
+        )),
+        DeleteOutcome::Timeout => DeleteOutcome::Timeout,
+    }
+}
+
+/// A checkout that isn't where it was: finish an earlier delete that stopped
+/// half way. `None` when there is nothing left of it.
+fn resume_checkout(item: &CleanupItem, path: &Path) -> Option<DeleteOutcome> {
+    let git = item.git.as_ref()?;
+    let checking = with_suffix(path, CHECKING);
+    if !is_gone(&checking) {
+        return Some(DeleteOutcome::Error(format!(
+            "an earlier delete was interrupted; it is untouched but now at {}",
+            checking.display()
+        )));
+    }
+    let deleting = with_suffix(path, DELETING);
+    if is_gone(&deleting) {
+        return None;
+    }
+    let checkout =
+        worktrees::recorded_worktree(Path::new(&git.repo), path).unwrap_or(worktrees::Checkout {
+            path: path.to_path_buf(),
+            kind: worktrees::CheckoutType::Orphan,
+        });
+    Some(finish_checkout(&deleting, &checkout))
 }
 
 // ---------------------------------------------------------------------------
@@ -176,49 +286,52 @@ pub fn scan_blocking(
     run_scan(cfg, cancel, &mut forward)
 }
 
+/// A pool of its own, so that a run never waits behind a scan in rayon's
+/// global one.
+fn bounded_pool(threads: usize) -> rayon::ThreadPool {
+    let build = |n: usize| rayon::ThreadPoolBuilder::new().num_threads(n).build();
+    build(threads.max(1))
+        .or_else(|_| build(1))
+        .expect("single-threaded rayon pool")
+}
+
 /// Dry-run: resolve ids against the last-scan map, re-check the allow-list,
-/// and report what would happen without touching the disk.
+/// and report what would happen without touching the disk. Items keep the
+/// order of `ids`.
 pub fn preview_delete(
     ids: &[String],
     items: &HashMap<String, CleanupItem>,
     roots: &[PathBuf],
 ) -> DeletePlan {
-    let mut plan_items: Vec<DeletePlanItem> = Vec::new();
-    let mut total_bytes: u64 = 0;
-    let mut blocked_count: u32 = 0;
+    use rayon::prelude::*;
 
-    for id in ids {
-        match items.get(id) {
-            Some(item) => {
-                let reason = check_deletion(item, roots).err();
-                let allowed = reason.is_none();
-                if allowed {
-                    total_bytes = total_bytes.saturating_add(item.size_bytes);
-                } else {
-                    blocked_count += 1;
-                }
-                plan_items.push(DeletePlanItem {
-                    id: item.id.clone(),
-                    path: item.path.clone(),
-                    size_bytes: item.size_bytes,
-                    tier: item.tier,
-                    allowed,
-                    reason,
-                });
-            }
-            None => {
-                blocked_count += 1;
-                plan_items.push(DeletePlanItem {
-                    id: id.clone(),
-                    path: String::new(),
-                    size_bytes: 0,
-                    tier: SafetyTier::Caution,
-                    allowed: false,
-                    reason: Some("item not found in last scan".to_string()),
-                });
+    let check = |id: &String| match items.get(id) {
+        Some(item) => {
+            let reason = check_deletion(item, roots).err();
+            DeletePlanItem {
+                id: item.id.clone(),
+                path: item.path.clone(),
+                size_bytes: item.size_bytes,
+                tier: item.tier,
+                allowed: reason.is_none(),
+                reason,
             }
         }
-    }
+        None => DeletePlanItem {
+            id: id.clone(),
+            path: String::new(),
+            size_bytes: 0,
+            tier: SafetyTier::Caution,
+            allowed: false,
+            reason: Some("item not found in last scan".to_string()),
+        },
+    };
+    let plan_items: Vec<DeletePlanItem> = bounded_pool(CHECK_CONCURRENCY.min(ids.len()))
+        .install(|| ids.par_iter().map(check).collect());
+
+    let allowed = plan_items.iter().filter(|i| i.allowed);
+    let total_bytes = allowed.fold(0u64, |sum, i| sum.saturating_add(i.size_bytes));
+    let blocked_count = plan_items.iter().filter(|i| !i.allowed).count() as u32;
 
     DeletePlan {
         items: plan_items,
@@ -250,34 +363,77 @@ pub fn delete_blocking(
     sink: &(dyn Fn(DeleteEvent) + Send + Sync),
 ) -> DeleteReport {
     use rayon::prelude::*;
-    use std::sync::atomic::{AtomicU32, AtomicU64};
     use std::sync::Mutex;
 
     let total = resolved.len() as u32;
     sink(DeleteEvent::Started { total });
 
-    let deleted_count = AtomicU32::new(0);
-    let reclaimed_total = AtomicU64::new(0);
-    let skipped_paths: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let report = Mutex::new(DeleteReport {
+        deleted: 0,
+        reclaimed_bytes: 0,
+        skipped: Vec::new(),
+        skipped_details: Vec::new(),
+    });
+    let deleted = |item: &CleanupItem| {
+        {
+            let mut r = report.lock().unwrap();
+            r.deleted += 1;
+            r.reclaimed_bytes = r.reclaimed_bytes.saturating_add(item.size_bytes);
+        }
+        sink(DeleteEvent::Deleted {
+            id: item.id.clone(),
+            path: item.path.clone(),
+            size_bytes: item.size_bytes,
+        });
+    };
+    let skipped = |item: &CleanupItem, reason: String| {
+        {
+            let mut r = report.lock().unwrap();
+            r.skipped.push(item.path.clone());
+            r.skipped_details.push(SkippedDetail {
+                path: item.path.clone(),
+                reason: reason.clone(),
+            });
+        }
+        sink(DeleteEvent::Skipped {
+            id: item.id.clone(),
+            path: item.path.clone(),
+            reason,
+        });
+    };
 
     // Split into items that pass the guardrails and ones rejected up front.
     let mut valid_items: Vec<CleanupItem> = Vec::with_capacity(resolved.len());
 
     for (id, maybe_item) in resolved {
-        let item = match maybe_item {
-            Some(it) => it,
-            None => {
-                sink(DeleteEvent::Skipped {
-                    id: id.clone(),
-                    path: String::new(),
-                    reason: "item not found in last scan".to_string(),
+        let Some(item) = maybe_item else {
+            let reason = "item not found in last scan".to_string();
+            {
+                let mut r = report.lock().unwrap();
+                r.skipped.push(id.clone());
+                r.skipped_details.push(SkippedDetail {
+                    path: id.clone(),
+                    reason: reason.clone(),
                 });
-                skipped_paths.lock().unwrap().push(id);
-                continue;
             }
+            sink(DeleteEvent::Skipped {
+                id,
+                path: String::new(),
+                reason,
+            });
+            continue;
         };
+        let path = Path::new(&item.path);
+        if let Some(reason) = drive_missing(path) {
+            skipped(&item, reason);
+            continue;
+        }
 
-        let path = PathBuf::from(&item.path);
+        // Git checkouts are judged by the worker, right before they go.
+        if item.git.is_some() {
+            valid_items.push(item);
+            continue;
+        }
 
         // Already gone — count it as done.
         //
@@ -291,134 +447,73 @@ pub fn delete_blocking(
         // Ordering them this way is safe because there is nothing here to
         // delete: this branch reports and moves on without touching the disk,
         // so it cannot be used to reach outside a cleanup root.
-        if !path.exists() {
-            deleted_count.fetch_add(1, Ordering::Relaxed);
-            reclaimed_total.fetch_add(item.size_bytes, Ordering::Relaxed);
-            sink(DeleteEvent::Deleted {
-                id: item.id.clone(),
-                path: item.path.clone(),
-                size_bytes: item.size_bytes,
-            });
+        if is_gone(path) {
+            deleted(&item);
             continue;
         }
 
         // Guardrail: never delete outside an allowed root. Dev-project
-        // artifacts and git checkouts revalidate on disk instead (see
-        // `check_deletion`).
-        if let Err(reason) = check_deletion(&item, roots) {
-            sink(DeleteEvent::Skipped {
-                id: item.id.clone(),
-                path: item.path.clone(),
-                reason,
-            });
-            skipped_paths.lock().unwrap().push(item.path.clone());
-            continue;
+        // artifacts revalidate on disk instead (see `check_deletion`).
+        match check_deletion(&item, roots) {
+            Ok(()) => valid_items.push(item),
+            Err(reason) => skipped(&item, reason),
         }
-
-        valid_items.push(item);
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(DELETE_CONCURRENCY.min(valid_items.len().max(1)))
-        .build()
-        .unwrap_or_else(|_| {
-            // Fall back to a single-threaded pool rather than the global one,
-            // so we never inherit a saturated rayon pool from the scan.
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .expect("single-threaded rayon pool")
-        });
+    let delete_one = |item: &CleanupItem| -> Result<(), String> {
+        let path = Path::new(&item.path);
+        // The drive may have gone since the checks above.
+        if let Some(reason) = drive_missing(path) {
+            return Err(reason);
+        }
+        let outcome = if is_gone(path) {
+            resume_checkout(item, path).unwrap_or(DeleteOutcome::Success)
+        } else {
+            if let Err(reason) = delete_engine::preflight_check(path) {
+                return if is_gone(path) { Ok(()) } else { Err(reason) };
+            }
+            if item.git.is_some() {
+                delete_checkout(path, to_recycle_bin)
+            } else {
+                delete_engine::delete_path(path, to_recycle_bin)
+            }
+        };
+        // A drive that vanishes half way makes every file on it look gone or
+        // broken; either way the real reason is the drive.
+        if let Some(reason) = drive_missing(path) {
+            return Err(reason);
+        }
+        match outcome {
+            DeleteOutcome::Success => Ok(()),
+            DeleteOutcome::Error(reason) => Err(reason),
+            DeleteOutcome::Timeout => Err(format!(
+                "the Recycle Bin did not finish within {}s; try permanent delete",
+                delete_engine::RECYCLE_TIMEOUT.as_secs()
+            )),
+        }
+    };
 
-    pool.install(|| {
+    bounded_pool(DELETE_CONCURRENCY.min(valid_items.len())).install(|| {
         valid_items.par_iter().for_each(|item| {
             // Cancellation (Stop automation / cancel_scan) short-circuits the
             // remaining items; already-deleted ones stay deleted.
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-
-            let path = PathBuf::from(&item.path);
-
-            // Preflight. The "already deleted" arm is the race fallback for an
-            // item that existed during the partition pass above but vanished
-            // before this worker reached it.
-            match delete_engine::preflight_check(&path) {
-                Err(reason) if reason == "already deleted" => {
-                    deleted_count.fetch_add(1, Ordering::Relaxed);
-                    reclaimed_total.fetch_add(item.size_bytes, Ordering::Relaxed);
-                    sink(DeleteEvent::Deleted {
-                        id: item.id.clone(),
-                        path: item.path.clone(),
-                        size_bytes: item.size_bytes,
-                    });
-                    return;
-                }
-                Err(reason) => {
-                    sink(DeleteEvent::Skipped {
-                        id: item.id.clone(),
-                        path: item.path.clone(),
-                        reason,
-                    });
-                    skipped_paths.lock().unwrap().push(item.path.clone());
-                    return;
-                }
-                Ok(()) => {}
-            }
-
-            let outcome = if item.git.is_some() {
-                delete_checkout(&path, to_recycle_bin)
-            } else {
-                delete_engine::delete_path(&path, to_recycle_bin)
-            };
-            match outcome {
-                DeleteOutcome::Success => {
-                    deleted_count.fetch_add(1, Ordering::Relaxed);
-                    reclaimed_total.fetch_add(item.size_bytes, Ordering::Relaxed);
-                    sink(DeleteEvent::Deleted {
-                        id: item.id.clone(),
-                        path: item.path.clone(),
-                        size_bytes: item.size_bytes,
-                    });
-                }
-                DeleteOutcome::Error(msg) => {
-                    sink(DeleteEvent::Skipped {
-                        id: item.id.clone(),
-                        path: item.path.clone(),
-                        reason: msg,
-                    });
-                    skipped_paths.lock().unwrap().push(item.path.clone());
-                }
-                DeleteOutcome::Timeout => {
-                    sink(DeleteEvent::Skipped {
-                        id: item.id.clone(),
-                        path: item.path.clone(),
-                        reason: format!(
-                            "the Recycle Bin did not finish within {}s; try permanent delete",
-                            delete_engine::RECYCLE_TIMEOUT.as_secs()
-                        ),
-                    });
-                    skipped_paths.lock().unwrap().push(item.path.clone());
-                }
+            match delete_one(item) {
+                Ok(()) => deleted(item),
+                Err(reason) => skipped(item, reason),
             }
         });
     });
 
-    let deleted = deleted_count.load(Ordering::Relaxed);
-    let reclaimed_bytes = reclaimed_total.load(Ordering::Relaxed);
-    let skipped = skipped_paths.into_inner().unwrap();
-
+    let report = report.into_inner().unwrap();
     sink(DeleteEvent::Finished {
-        deleted,
-        reclaimed_bytes,
-        skipped: skipped.len() as u32,
+        deleted: report.deleted,
+        reclaimed_bytes: report.reclaimed_bytes,
+        skipped: report.skipped.len() as u32,
     });
-
-    DeleteReport {
-        deleted,
-        reclaimed_bytes,
-        skipped,
-    }
+    report
 }
 
 #[cfg(test)]
@@ -717,6 +812,173 @@ mod tests {
             Some(DeleteEvent::Started { total: 0 })
         ));
         assert!(matches!(events.last(), Some(DeleteEvent::Finished { .. })));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn items_on_a_drive_that_is_gone_are_kept_with_that_reason() {
+        let letter = (b'D'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|c| std::fs::metadata(format!("{c}:\\")).is_err())
+            .expect("a free drive letter");
+        let path = PathBuf::from(format!("{letter}:/x/cache"));
+        let item = item_at("a", &path, 5);
+        let want = format!("drive {letter}: is no longer connected");
+
+        let recorder = Recorder::default();
+        let report = delete_blocking(
+            vec![("a".to_string(), Some(item.clone()))],
+            std::slice::from_ref(&path),
+            false,
+            &AtomicBool::new(false),
+            &recorder.sink(),
+        );
+        assert_eq!((report.deleted, report.reclaimed_bytes), (0, 0));
+        assert_eq!(report.skipped_details[0].path, item.path);
+        assert_eq!(report.skipped_details[0].reason, want);
+
+        let items = HashMap::from([("a".to_string(), item)]);
+        let plan = preview_delete(&["a".to_string()], &items, std::slice::from_ref(&path));
+        assert_eq!(plan.items[0].reason.as_deref(), Some(want.as_str()));
+    }
+
+    #[test]
+    fn a_preview_keeps_the_requested_order() {
+        let root = tempfile::tempdir().unwrap();
+        let mut items = HashMap::new();
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            let id = format!("i{i}");
+            let dir = root.path().join(&id);
+            std::fs::create_dir(&dir).unwrap();
+            items.insert(id.clone(), item_at(&id, &dir, 1));
+            ids.push(id);
+        }
+        ids.insert(7, "unknown".into());
+        let plan = preview_delete(&ids, &items, &[root.path().to_path_buf()]);
+        let got: Vec<&String> = plan.items.iter().map(|i| &i.id).collect();
+        assert_eq!(got, ids.iter().collect::<Vec<_>>());
+        assert_eq!((plan.total_bytes, plan.blocked_count), (40, 1));
+        assert!(preview_delete(&[], &items, &[]).items.is_empty());
+    }
+
+    // -- git checkouts ----------------------------------------------------
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = worktrees::git_command(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    /// A repository and a linked worktree of it, last used in 2020.
+    fn old_worktree(root: &Path) -> (PathBuf, PathBuf, CleanupItem) {
+        let (repo, wt) = (root.join("repo"), root.join("wt"));
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "one"]);
+        let at = wt.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "-b", "feat", &at]);
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let admin = repo.join(".git/worktrees/wt");
+        for dir in [&wt, &admin, &admin.join("logs")] {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                if e.file_type().unwrap().is_file() {
+                    let f = std::fs::File::options().write(true).open(e.path());
+                    f.unwrap().set_modified(old).unwrap();
+                }
+            }
+        }
+        let mut item = item_at("wt", &wt, 3);
+        item.git = Some(safai_rules::GitInfo {
+            kind: safai_rules::CheckoutKind::Worktree,
+            repo: repo.to_string_lossy().into_owned(),
+            branch: Some("feat".into()),
+            merged: false,
+            pushed: false,
+            last_active_secs: None,
+        });
+        (repo, wt, item)
+    }
+
+    fn delete_now(item: &CleanupItem) -> DeleteReport {
+        delete_blocking(
+            vec![(item.id.clone(), Some(item.clone()))],
+            &[],
+            false,
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+    }
+
+    #[test]
+    fn a_finished_worktree_goes_together_with_its_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, item) = old_worktree(tmp.path());
+        let report = delete_now(&item);
+        assert_eq!(report.deleted, 1, "{:?}", report.skipped_details);
+        assert!(is_gone(&wt) && is_gone(&with_suffix(&wt, DELETING)));
+        assert!(is_gone(&repo.join(".git/worktrees/wt")));
+    }
+
+    /// A delete that stops half way is not a success, neither then nor when it
+    /// is tried again, until the files are really gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_half_deleted_worktree_is_reported_until_it_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, item) = old_worktree(tmp.path());
+        std::fs::create_dir(wt.join("node_modules")).unwrap();
+        std::fs::write(wt.join("node_modules/busy.bin"), "x").unwrap();
+        delete_engine::deny_delete(&wt.join("node_modules"), true);
+
+        for _ in 0..2 {
+            let report = delete_now(&item);
+            assert_eq!((report.deleted, report.skipped.len()), (0, 1));
+            let why = &report.skipped_details[0].reason;
+            assert!(
+                why.contains("partly deleted") && why.contains(DELETING),
+                "{why}"
+            );
+            assert!(!is_gone(&repo.join(".git/worktrees/wt")), "record is kept");
+        }
+        let rest = with_suffix(&wt, DELETING).join("node_modules");
+        delete_engine::deny_delete(&rest, false);
+        assert_eq!(delete_now(&item).deleted, 1);
+        assert!(is_gone(&with_suffix(&wt, DELETING)));
+        assert!(is_gone(&repo.join(".git/worktrees/wt")));
+    }
+
+    #[test]
+    fn a_worktree_with_new_work_is_left_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, wt, item) = old_worktree(tmp.path());
+        std::fs::write(wt.join("a.txt"), "edited").unwrap();
+        let report = delete_now(&item);
+        assert_eq!(report.deleted, 0);
+        assert!(report.skipped_details[0].reason.contains("uncommitted"));
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "edited");
+
+        // The same check, on a checkout that was already moved out of reach.
+        let moved = with_suffix(&wt, CHECKING);
+        let kind = worktrees::classify(&wt).unwrap().kind;
+        std::fs::rename(&wt, &moved).unwrap();
+        let moved = worktrees::Checkout { path: moved, kind };
+        let found = worktrees::risks_after_rename(&moved, false, false);
+        assert!(found.join("|").contains("uncommitted"), "{found:?}");
     }
 
     // -- build_scan_config ------------------------------------------------

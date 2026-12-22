@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::detect::display_path;
 use crate::dev;
@@ -131,13 +132,25 @@ fn path_key(path: &Path) -> String {
 }
 
 /// Turn the folders the drive walk found a `.git` in into checkouts, adding
-/// every registered worktree the walk itself could not reach.
-pub fn collect(git_dirs: &[PathBuf]) -> Vec<Checkout> {
+/// every registered worktree the walk itself could not reach, as long as it is
+/// inside `scope`: a scan of one folder must not offer folders elsewhere.
+pub fn collect(git_dirs: &[PathBuf], scope: &[PathBuf], cancel: &AtomicBool) -> Vec<Checkout> {
+    let scope: Vec<String> = scope.iter().map(|r| path_key(r)).collect();
+    let in_scope = |key: &str| {
+        scope.iter().any(|root| {
+            key.strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Checkout> = Vec::new();
     let mut queue: Vec<PathBuf> = git_dirs.to_vec();
     while let Some(path) = queue.pop() {
-        if !seen.insert(path_key(&path)) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let key = path_key(&path);
+        if !in_scope(&key) || !seen.insert(key) {
             continue;
         }
         let Some(checkout) = classify(&path) else {
@@ -156,7 +169,20 @@ pub fn collect(git_dirs: &[PathBuf]) -> Vec<Checkout> {
 // git plumbing
 // ---------------------------------------------------------------------------
 
-fn git_command(dir: &Path) -> Command {
+/// Settings a parent process (a git hook, an agent) may have left behind that
+/// make git ignore the folder it is pointed at.
+const GIT_OVERRIDES: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+];
+
+/// `git -C dir`, silent, never prompting, and judging that folder only.
+pub fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     // Never take locks or refresh the index: a scan must not disturb an agent
     // working in the same repository.
@@ -164,11 +190,11 @@ fn git_command(dir: &Path) -> Command {
         .arg("-C")
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    for name in GIT_OVERRIDES {
+        cmd.env_remove(name);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -231,27 +257,37 @@ fn is_regenerable(path: &Path) -> bool {
         return false;
     };
     let low = name.to_ascii_lowercase();
-    const FOLDERS: &[&str] = &[
-        "node_modules",
-        "__pycache__",
-        "dist",
-        "dist-electron",
-        "coverage",
-        ".vite",
-        ".cache",
+    const FOLDERS: &[&str] = &["node_modules", "__pycache__", ".vite", ".cache"];
+    // Ordinary words: only build output when a project sits right beside them.
+    const PROJECT_FOLDERS: &[&str] = &["dist", "dist-electron", "coverage"];
+    const FILES: &[&str] = &[
+        ".ds_store",
+        "thumbs.db",
+        ".eslintcache",
+        "next-env.d.ts",
+        // Crash logs of the package managers. Any other log may be a result.
+        "npm-debug.log",
+        "yarn-debug.log",
+        "yarn-error.log",
+        "pnpm-debug.log",
+        "lerna-debug.log",
     ];
-    const FILES: &[&str] = &[".ds_store", "thumbs.db", ".eslintcache", "next-env.d.ts"];
-    const EXTENSIONS: &[&str] = &["pyc", "tsbuildinfo", "log"];
-    let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-    if FOLDERS.contains(&low.as_str()) {
-        return true;
-    }
-    // Hook launchers that husky and vite-plus write on install.
-    let parent = path.parent().and_then(|p| p.file_name());
-    if low == "_" && parent.is_some_and(|p| p == ".husky" || p == ".vite-hooks") {
-        return true;
-    }
-    if is_dir {
+    const EXTENSIONS: &[&str] = &["pyc", "tsbuildinfo"];
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        if FOLDERS.contains(&low.as_str()) {
+            return true;
+        }
+        let parent = path.parent();
+        if PROJECT_FOLDERS.contains(&low.as_str())
+            && parent.is_some_and(|p| dev::has_any(p, dev::PROJECT_MANIFESTS))
+        {
+            return true;
+        }
+        // Hook launchers that husky and vite-plus write on install.
+        let parent = parent.and_then(Path::file_name);
+        if low == "_" && parent.is_some_and(|p| p == ".husky" || p == ".vite-hooks") {
+            return true;
+        }
         // Generic names (`build`, `target`, `.env`) need their marker files.
         return dev::validate(path).is_some();
     }
@@ -293,7 +329,8 @@ fn same_bytes(a: &Path, b: &Path) -> Option<bool> {
     }
 }
 
-fn same_content(a: &Path, b: &Path, compare: Compare) -> bool {
+/// Do two files hold the same data?
+pub fn same_content(a: &Path, b: &Path, compare: Compare) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
         return false;
     };
@@ -312,48 +349,42 @@ fn same_content(a: &Path, b: &Path, compare: Compare) -> bool {
     }
 }
 
-/// Files under `path` (a file or folder) with no identical copy at the same
-/// place in `main`. Stops early once `limit` files were examined, returning
-/// `None` for "too many to verify".
-fn unique_files(
-    path: &Path,
-    main: Option<&Path>,
-    compare: Compare,
-    seen: &mut usize,
-) -> Option<Vec<PathBuf>> {
-    let Ok(md) = std::fs::symlink_metadata(path) else {
-        return Some(vec![path.to_path_buf()]);
-    };
-    if md.file_type().is_symlink() {
-        return Some(Vec::new()); // a link holds no data of its own
+/// A file, and where the main checkout would have its copy.
+type Candidate = (PathBuf, Option<PathBuf>);
+
+/// List the files under `path` (a file or folder) that no tool regenerates,
+/// each with its counterpart below `main`. `None` for "too many to verify".
+fn list_files(path: PathBuf, main: Option<PathBuf>, out: &mut Vec<Candidate>) -> Option<()> {
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.file_type().is_symlink() => return Some(()), // holds no data of its own
+        Ok(md) if md.is_dir() => {}
+        Ok(_) => {
+            out.push((path, main));
+            return Some(());
+        }
+        Err(_) => {
+            out.push((path, None));
+            return Some(());
+        }
     }
-    if !md.is_dir() {
-        *seen += 1;
-        let duplicate = main.is_some_and(|m| same_content(path, m, compare));
-        return Some(if duplicate {
-            Vec::new()
-        } else {
-            vec![path.to_path_buf()]
-        });
-    }
-    let mut out = Vec::new();
     // `std` here, not the fast reader: an unreadable folder must not look empty.
-    let Ok(rd) = std::fs::read_dir(path) else {
-        return Some(vec![path.to_path_buf()]);
+    let Ok(rd) = std::fs::read_dir(&path) else {
+        out.push((path, None));
+        return Some(());
     };
     for entry in rd {
-        let Ok(entry) = entry else { return None };
-        if *seen > IGNORED_FILE_BUDGET {
+        let entry = entry.ok()?;
+        if out.len() > IGNORED_FILE_BUDGET {
             return None;
         }
         let child = entry.path();
         if is_regenerable(&child) {
             continue;
         }
-        let main_child = main.map(|m| m.join(entry.file_name()));
-        out.extend(unique_files(&child, main_child.as_deref(), compare, seen)?);
+        let counterpart = main.as_ref().map(|m| m.join(entry.file_name()));
+        list_files(child, counterpart, out)?;
     }
-    Some(out)
+    Some(())
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -404,24 +435,27 @@ fn unique_among(
     main: Option<&Path>,
     compare: Compare,
 ) -> Option<Vec<PathBuf>> {
-    let mut seen = 0;
-    let mut out = Vec::new();
+    use rayon::prelude::*;
+
+    let mut files = Vec::new();
     for rel in ignored {
         let path = dir.join(&rel);
         if is_regenerable(&path) {
             continue;
         }
-        let counterpart = main.map(|m| m.join(&rel));
-        out.extend(unique_files(
-            &path,
-            counterpart.as_deref(),
-            compare,
-            &mut seen,
-        )?);
+        list_files(path, main.map(|m| m.join(&rel)), &mut files)?;
     }
+    // Reading both copies is what takes the time, so do it side by side: one
+    // checkout with thousands of ignored files used to hold up a whole scan.
     Some(
-        out.into_iter()
-            .map(|p| p.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(p))
+        files
+            .into_par_iter()
+            .filter(|(file, copy)| {
+                !copy
+                    .as_ref()
+                    .is_some_and(|copy| same_content(file, copy, compare))
+            })
+            .map(|(p, _)| p.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(p))
             .collect(),
     )
 }
@@ -481,7 +515,7 @@ fn working_tree_risks(
 }
 
 /// Paths of initialised submodules, or `None` if git can't say.
-fn submodules(dir: &Path) -> Option<Vec<PathBuf>> {
+pub fn submodules(dir: &Path) -> Option<Vec<PathBuf>> {
     if !dir.join(".gitmodules").exists() {
         return Some(Vec::new());
     }
@@ -583,7 +617,7 @@ pub fn risks(checkout: &Checkout, allow_ignored: bool, compare: Compare) -> Vec<
                 let mut found = working_tree_risks(&sub, counterpart.as_deref(), false, compare);
                 found.extend(commit_risk(
                     &sub,
-                    &["HEAD", "--branches"],
+                    &["HEAD", "--branches", "--tags"],
                     &["--remotes"],
                     "commits not on any remote",
                 ));
@@ -734,7 +768,8 @@ fn idle_risk(info: &GitInfo, now: u64) -> Option<String> {
 /// Judge every linked worktree, and every clone that shares its remote with
 /// another clone on this machine. A repository's only clone is a project, not
 /// a leftover, so those are not reported (see the offload command instead).
-pub fn inspect_all(checkouts: &[Checkout]) -> Vec<Inspected> {
+/// Once `cancel` is set, checkouts not judged yet are left out.
+pub fn inspect_all(checkouts: &[Checkout], cancel: &AtomicBool) -> Vec<Inspected> {
     use rayon::prelude::*;
 
     let clones: Vec<(&Checkout, String)> = checkouts
@@ -765,6 +800,7 @@ pub fn inspect_all(checkouts: &[Checkout]) -> Vec<Inspected> {
     let now = now_secs();
     let mut judged: Vec<(Inspected, Option<&str>)> = candidates
         .into_par_iter()
+        .filter(|_| !cancel.load(Ordering::Relaxed))
         .map(|(c, url)| {
             let mut info = describe(c);
             let mut risks = risks(c, false, Compare::Sampled);
@@ -802,16 +838,16 @@ pub fn inspect_all(checkouts: &[Checkout]) -> Vec<Inspected> {
     judged.into_iter().map(|(i, _)| i).collect()
 }
 
-/// Deletion-time re-check, run immediately before removal.
-pub fn revalidate(path: &Path) -> Result<Checkout, String> {
-    if dev::is_home_or_root(path) {
+/// Re-check one checkout. Use [`Compare::Full`] immediately before removal.
+pub fn revalidate(path: &Path, compare: Compare) -> Result<Checkout, String> {
+    if dev::resolves_to_home_or_root(path) {
         return Err("refusing to remove a profile or drive root".into());
     }
     if std::env::current_dir().is_ok_and(|cwd| path_key(&cwd).starts_with(&path_key(path))) {
         return Err("Safai is running from inside this folder".into());
     }
     let checkout = classify(path).ok_or("no longer a git checkout")?;
-    let mut found = risks(&checkout, false, Compare::Full);
+    let mut found = risks(&checkout, false, compare);
     found.extend(match dev::last_active_secs(path, now_secs()) {
         Some(t) if now_secs().saturating_sub(t) >= MIN_IDLE_SECS => None,
         _ => Some("used in the last 24 hours".to_string()),
@@ -821,6 +857,45 @@ pub fn revalidate(path: &Path) -> Result<Checkout, String> {
     } else {
         Err(found.join("; "))
     }
+}
+
+/// Judge a checkout again after it was renamed out of everyone's reach, which
+/// closes the gap between the last check and the delete.
+///
+/// `had_submodules`: git finds a linked worktree's submodules by their old
+/// location, so only the checkout itself can be read after the rename. Judge
+/// such a worktree with [`Compare::Full`] before renaming it.
+pub fn risks_after_rename(
+    checkout: &Checkout,
+    allow_ignored: bool,
+    had_submodules: bool,
+) -> Vec<String> {
+    if !had_submodules || checkout.kind == CheckoutType::Clone {
+        return risks(checkout, allow_ignored, Compare::Full);
+    }
+    let args = ["status", "--porcelain=v1", "--ignore-submodules=all"];
+    match git(&checkout.path, &args) {
+        Some(s) if s.is_empty() => Vec::new(),
+        Some(_) => vec!["changed while it was being checked".into()],
+        None => vec!["git could not read this checkout".into()],
+    }
+}
+
+/// The linked worktree that `repo` has on record at `path`, even when the
+/// folder itself is gone.
+pub fn recorded_worktree(repo: &Path, path: &Path) -> Option<Checkout> {
+    let want = display_path(&path.join(".git")).to_lowercase();
+    std::fs::read_dir(repo.join(".git").join("worktrees"))
+        .ok()?
+        .flatten()
+        .find(|e| {
+            std::fs::read_to_string(e.path().join("gitdir"))
+                .is_ok_and(|t| display_path(Path::new(t.trim())).to_lowercase() == want)
+        })
+        .map(|e| Checkout {
+            path: path.to_path_buf(),
+            kind: CheckoutType::Linked { admin: e.path() },
+        })
 }
 
 /// Drop a removed worktree's record from its repository. Best effort: git
@@ -837,18 +912,20 @@ pub fn forget(checkout: &Checkout) {
 }
 
 /// Agent tools keep worktrees inside hidden folders the project walk skips.
-/// Given a hidden folder, return the worktree folder(s) inside it.
+/// Given a hidden folder, return the worktree folder(s) inside it. Links are
+/// left out: their target is walked at its own place.
 pub fn hidden_worktree_dirs(hidden: &Path) -> Vec<PathBuf> {
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     if hidden.file_name().is_some_and(|n| n == ".worktrees") {
         return vec![hidden.to_path_buf()];
     }
-    [
-        hidden.join("worktrees"),
-        hidden.join("data").join("worktrees"),
-    ]
-    .into_iter()
-    .filter(|p| p.is_dir())
-    .collect()
+    let data = hidden.join("data");
+    let mut out = vec![hidden.join("worktrees")];
+    if real_dir(&data) {
+        out.push(data.join("worktrees"));
+    }
+    out.retain(|p| real_dir(p));
+    out
 }
 
 #[cfg(test)]
@@ -947,8 +1024,16 @@ mod tests {
         assert!(matches!(wt.kind, CheckoutType::Linked { .. }));
         assert_eq!(risks(&wt, false, Compare::Full), Vec::<String>::new());
         // Only the main repo was walked; the worktree comes from its registry.
-        let all = collect(std::slice::from_ref(&lab.repo));
+        let go = AtomicBool::new(false);
+        let repos = std::slice::from_ref(&lab.repo);
+        let all = collect(repos, std::slice::from_ref(&lab.root), &go);
         assert_eq!(all.len(), 2);
+        // Scanning only the repository must not offer a folder outside it.
+        let only_repo = collect(repos, repos, &go);
+        assert_eq!(only_repo.len(), 1);
+        assert_eq!(only_repo[0].path, lab.repo);
+        let stop = AtomicBool::new(true);
+        assert!(inspect_all(&all, &stop).is_empty());
     }
 
     #[test]
@@ -1083,7 +1168,9 @@ mod tests {
     fn orphan_and_recent_checkouts_are_refused() {
         let lab = lab();
         let wt = worktree(&lab, "wt", &["-b", "feat"]);
-        assert!(revalidate(&wt.path).unwrap_err().contains("24 hours"));
+        assert!(revalidate(&wt.path, Compare::Full)
+            .unwrap_err()
+            .contains("24 hours"));
         fs::remove_dir_all(lab.repo.join(".git/worktrees")).unwrap();
         let orphan = classify(&wt.path).unwrap();
         assert_eq!(orphan.kind, CheckoutType::Orphan);
@@ -1113,10 +1200,101 @@ mod tests {
             &copy,
             &["remote", "set-url", "origin", "git@example.invalid:o/r"],
         );
-        let all = collect(&[lab.repo.clone(), copy]);
-        let judged = inspect_all(&all);
+        let go = AtomicBool::new(false);
+        let all = collect(
+            &[lab.repo.clone(), copy],
+            std::slice::from_ref(&lab.root),
+            &go,
+        );
+        let judged = inspect_all(&all, &go);
         assert_eq!(judged.len(), 2, "same remote in two URL styles");
         assert!(judged.iter().any(|i| !i.risks.is_empty()));
+    }
+
+    #[test]
+    fn results_that_look_like_build_output_are_unique() {
+        let lab = lab();
+        fs::write(lab.repo.join(".gitignore"), "*.log\ndist\nout/\n").unwrap();
+        run(&lab.repo, &["commit", "-qam", "ignore"]);
+        let wt = worktree(&lab, "wt", &["-b", "feat"]);
+        fs::write(wt.path.join("experiment.log"), "42").unwrap();
+        fs::write(wt.path.join("npm-debug.log"), "x").unwrap();
+        fs::write(wt.path.join("dist"), "a file, not a folder").unwrap();
+        // A `dist` folder with no project beside it is just a folder.
+        fs::create_dir_all(wt.path.join("out/dist")).unwrap();
+        fs::write(wt.path.join("out/dist/result.bin"), "r").unwrap();
+        let mut found = unique_ignored(&wt.path).unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            ["dist", "experiment.log", "out/dist/result.bin"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn a_submodule_commit_held_only_by_a_tag_is_a_risk() {
+        let lab = lab();
+        run(
+            &lab.repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &lab.repo.to_string_lossy(),
+                "sub",
+            ],
+        );
+        run(&lab.repo, &["commit", "-qm", "sub"]);
+        run(
+            &lab.repo,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        let me = classify(&lab.repo).unwrap();
+        assert_eq!(risks(&me, false, Compare::Full), Vec::<String>::new());
+
+        let sub = lab.repo.join("sub");
+        run(&sub, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        run(&sub, &["tag", "keep-me"]);
+        run(&sub, &["reset", "-q", "--hard", "HEAD~1"]);
+        let r = risks(&me, false, Compare::Full).join("|");
+        assert!(
+            r.contains("submodule sub: 1 commits not on any remote"),
+            "{r}"
+        );
+    }
+
+    /// A git hook exports `GIT_DIR`; obeying it would judge the wrong repo.
+    #[test]
+    fn inherited_git_settings_are_dropped() {
+        let cmd = git_command(Path::new("."));
+        for name in GIT_OVERRIDES {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == *name && v.is_none()),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_linked_worktree_folder_is_not_entered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("projects");
+        let hidden = tmp.path().join(".claude");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&hidden).unwrap();
+        let ok = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(hidden.join("worktrees"))
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+        assert!(hidden_worktree_dirs(&hidden).is_empty());
+        fs::create_dir_all(hidden.join("data/worktrees")).unwrap();
+        assert_eq!(hidden_worktree_dirs(&hidden).len(), 1);
     }
 
     #[test]

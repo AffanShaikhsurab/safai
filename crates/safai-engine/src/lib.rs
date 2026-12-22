@@ -9,7 +9,7 @@ pub mod disk;
 pub mod engine;
 pub mod offload;
 
-pub use delete::{DeleteEvent, DeletePlan, DeletePlanItem, DeleteReport};
+pub use delete::{DeleteEvent, DeletePlan, DeletePlanItem, DeleteReport, SkippedDetail};
 pub use disk::DriveInfo;
 pub use engine::{
     build_scan_config, check_deletion, delete_blocking, drive_mount, is_within_allowed,

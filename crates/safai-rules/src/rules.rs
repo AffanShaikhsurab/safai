@@ -64,6 +64,9 @@ pub fn rule_paths(rule: &CleanupRule) -> Vec<PathBuf> {
         .flat_map(|spec| expand_all(spec.raw))
         .collect();
     out.extend(relocated_caches(rule.id));
+    // A cache that is a link lives somewhere else: deleting the link would free
+    // nothing, and deleting its target would leave the tool with a dead link.
+    out.retain(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink()));
     let mut seen = HashSet::new();
     out.retain(|p| seen.insert(display_path(p).to_lowercase()));
     out
@@ -125,8 +128,29 @@ fn relocated_caches(id: &str) -> Vec<PathBuf> {
     candidates
         .into_iter()
         .flatten()
-        .filter(|p| p.is_absolute() && p.is_dir() && !crate::dev::is_home_or_root(p))
+        .filter_map(cache_folder)
         .collect()
+}
+
+/// The real folder a cache setting points at, unless that is a profile or drive
+/// root however it is spelled (`%USERPROFILE%\cache\..`).
+fn cache_folder(setting: PathBuf) -> Option<PathBuf> {
+    if !setting.is_absolute() || !setting.is_dir() {
+        return None;
+    }
+    if std::fs::symlink_metadata(&setting).ok()?.is_symlink()
+        || crate::dev::resolves_to_home_or_root(&setting)
+    {
+        return None;
+    }
+    let real = std::fs::canonicalize(&setting).ok()?;
+    let text = real.to_string_lossy();
+    if text.starts_with(r"\\?\UNC\") {
+        return None; // a network share is somebody else's disk
+    }
+    Some(PathBuf::from(
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
+    ))
 }
 
 /// The full seed rule set. Order is roughly by category for stable output.
@@ -496,4 +520,43 @@ pub fn all_rules() -> Vec<CleanupRule> {
         // rules in this table: they are discovered across whole drives and
         // validated per ecosystem by `crate::dev`.
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cache_setting_never_resolves_to_the_profile_or_a_link() {
+        let home = PathBuf::from(
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .unwrap(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        assert!(cache_folder(cache.clone()).is_some());
+        assert!(cache_folder(home.clone()).is_none());
+        assert!(cache_folder(home.join(".")).is_none());
+        let inside = std::fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+        if let Some(dir) = inside {
+            assert!(cache_folder(dir.path().join("..")).is_none());
+        }
+        #[cfg(windows)]
+        {
+            let link = tmp.path().join("link");
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&home)
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+            assert!(cache_folder(link).is_none());
+        }
+    }
 }

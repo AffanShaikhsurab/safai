@@ -331,7 +331,7 @@ fn list_allocated(dir: &Path) -> Vec<UsageEntry> {
             .into_iter()
             .filter_map(|e| {
                 Some(UsageEntry {
-                    name: e.path.file_name()?.to_string_lossy().into_owned(),
+                    name: e.path.file_name()?.to_os_string(),
                     is_dir: e.is_dir,
                     allocated: e.size,
                     file_id: 0,

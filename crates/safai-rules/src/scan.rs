@@ -479,11 +479,16 @@ fn discover_with_progress(
 /// many times and can take a while on a machine with hundreds of checkouts.
 fn inspect_checkouts(
     git_dirs: &[PathBuf],
+    scope: &[PathBuf],
+    cancel: &AtomicBool,
     found_bytes: u64,
     on_event: &mut dyn FnMut(ScanEvent),
 ) -> Vec<Inspected> {
     std::thread::scope(|s| {
-        let handle = s.spawn(|| worktrees::inspect_all(&worktrees::collect(git_dirs)));
+        let handle = s.spawn(|| {
+            let checkouts = worktrees::collect(git_dirs, scope, cancel);
+            worktrees::inspect_all(&checkouts, cancel)
+        });
         while !handle.is_finished() {
             std::thread::sleep(SIZE_PROGRESS_INTERVAL);
             on_event(ScanEvent::Progress {
@@ -725,7 +730,14 @@ pub fn run_scan(
             ));
         }
         let mut removable: Vec<PathBuf> = Vec::new();
-        for found in inspect_checkouts(&discovery.git_dirs, found_bytes, on_event) {
+        let inspected = inspect_checkouts(
+            &discovery.git_dirs,
+            &cfg.project_scan_roots,
+            cancel,
+            found_bytes,
+            on_event,
+        );
+        for found in inspected {
             if !found.risks.is_empty() {
                 kept_checkouts.push(found.kept());
                 continue;

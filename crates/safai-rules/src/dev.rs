@@ -571,7 +571,7 @@ fn has_marker(dir: &Path, marker: &str) -> bool {
     dir.join(marker).exists()
 }
 
-fn has_any(dir: &Path, markers: &[&str]) -> bool {
+pub(crate) fn has_any(dir: &Path, markers: &[&str]) -> bool {
     markers.iter().any(|m| has_marker(dir, m))
 }
 
@@ -786,7 +786,7 @@ pub fn discover(
 /// Files whose presence marks a folder as (part of) a project. Used to climb
 /// from e.g. `android/app/build` up to the React Native project root when
 /// there is no git repo to anchor on.
-const PROJECT_MANIFESTS: &[&str] = &[
+pub(crate) const PROJECT_MANIFESTS: &[&str] = &[
     "package.json",
     "pubspec.yaml",
     "Cargo.toml",
@@ -819,6 +819,18 @@ pub fn is_home_or_root(dir: &Path) -> bool {
         }
         None => false,
     }
+}
+
+/// [`is_home_or_root`] for paths about to be deleted: resolves links, `..` and
+/// casing first, so no spelling of the profile folder gets through.
+pub fn resolves_to_home_or_root(dir: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(dir) else {
+        return is_home_or_root(dir);
+    };
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    is_home_or_root(dir) || real.parent().is_none() || home.is_some_and(|h| h.starts_with(&real))
 }
 
 /// How far up to look for the enclosing git repository.
@@ -881,20 +893,8 @@ pub fn is_tracked_by_git(repo: &Path, artifact: &Path) -> bool {
     let Ok(rel) = artifact.strip_prefix(repo) else {
         return false;
     };
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(repo)
-        .args(["ls-files", "-z", "--"])
-        .arg(rel)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flash from the GUI app.
-        cmd.creation_flags(0x0800_0000);
-    }
-    match cmd.output() {
+    let mut cmd = crate::worktrees::git_command(repo);
+    match cmd.args(["ls-files", "-z", "--"]).arg(rel).output() {
         Ok(out) => out.status.success() && !out.stdout.is_empty(),
         Err(_) => false,
     }

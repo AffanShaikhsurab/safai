@@ -283,6 +283,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 safai_rules::fixed_drive_roots()
             } else {
                 paths
+                    .into_iter()
+                    .map(|p| std::path::absolute(&p).unwrap_or(p))
+                    .collect()
             };
             let cancel = AtomicBool::new(false);
             let reports: Vec<_> = roots
