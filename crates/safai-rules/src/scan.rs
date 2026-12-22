@@ -10,12 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::detect::{detect_tools, display_path, expand, path_is_on_drives};
-use crate::dev::{self, DevArtifact};
+use crate::detect::{detect_tools, display_path, path_is_on_drives};
+use crate::dev::{self, DevArtifact, Discovery};
 use crate::model::{
-    Category, CategoryGroup, CleanupItem, DevInfo, SafetyTier, ScanEvent, ScanReport,
+    Category, CategoryGroup, CheckoutKind, CleanupItem, DevInfo, GitInfo, SafetyTier, ScanEvent,
+    ScanReport,
 };
-use crate::rules::{all_rules, CleanupRule};
+use crate::rules::{all_rules, rule_paths, CleanupRule};
+use crate::worktrees::{self, Inspected};
 
 /// Configuration for a scan run.
 #[derive(Debug, Clone)]
@@ -76,7 +78,8 @@ const MAX_LARGE_FOLDERS: usize = 20;
 const MAX_DISCOVERY_CANDIDATES: usize = 256;
 
 /// Stable category ordering for deterministic group output.
-const CATEGORY_ORDER: [Category; 7] = [
+const CATEGORY_ORDER: [Category; 8] = [
+    Category::Worktree,
     Category::PackageCache,
     Category::EditorStorage,
     Category::BuildArtifact,
@@ -95,6 +98,7 @@ pub fn label_for(category: Category) -> &'static str {
         Category::Temp => "Temporary files",
         Category::Model => "Downloaded models",
         Category::Browser => "Browser binaries",
+        Category::Worktree => "Git worktrees & clones",
         Category::Other => "Other large items",
     }
 }
@@ -308,6 +312,8 @@ struct PendingDir {
     is_large_folder: bool,
     /// Project context for dev artifacts.
     dev: Option<DevInfo>,
+    /// Set for removable git checkouts.
+    git: Option<GitInfo>,
 }
 
 /// Size every directory job in `paths` **concurrently** in one shared
@@ -447,7 +453,7 @@ fn discover_with_progress(
     found_bytes: u64,
     budget: Duration,
     on_event: &mut dyn FnMut(ScanEvent),
-) -> (Vec<DevArtifact>, bool) {
+) -> Discovery {
     let dirs_seen = AtomicU64::new(0);
     let deadline = Instant::now() + budget;
     std::thread::scope(|s| {
@@ -467,6 +473,49 @@ fn discover_with_progress(
         }
         handle.join().unwrap_or_default()
     })
+}
+
+/// Run [`worktrees::inspect_all`] while streaming a heartbeat: it runs git
+/// many times and can take a while on a machine with hundreds of checkouts.
+fn inspect_checkouts(
+    git_dirs: &[PathBuf],
+    found_bytes: u64,
+    on_event: &mut dyn FnMut(ScanEvent),
+) -> Vec<Inspected> {
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| worktrees::inspect_all(&worktrees::collect(git_dirs)));
+        while !handle.is_finished() {
+            std::thread::sleep(SIZE_PROGRESS_INTERVAL);
+            on_event(ScanEvent::Progress {
+                current_path: "Checking git worktrees for unsaved work…".to_string(),
+                found_bytes,
+                rules_checked: 0,
+                rules_total: 0,
+            });
+        }
+        handle.join().unwrap_or_default()
+    })
+}
+
+/// Why this checkout can go, in one or two sentences.
+fn checkout_note(info: &GitInfo) -> String {
+    let landed = match (info.merged, info.pushed) {
+        (true, _) => "Its work is merged.",
+        (false, true) => "Its commits are pushed.",
+        (false, false) => {
+            "Its commits are not pushed, but the branch stays in the main repository."
+        }
+    };
+    match info.kind {
+        CheckoutKind::Worktree => format!(
+            "Leftover git worktree with nothing uncommitted. {landed} \
+             Recreate it with `git worktree add`."
+        ),
+        CheckoutKind::Clone => format!(
+            "Extra clone of {}, which is also cloned elsewhere on this PC. {landed}",
+            info.repo
+        ),
+    }
 }
 
 /// Attach project context to each artifact: project root, kind, and last
@@ -593,6 +642,7 @@ pub fn run_scan(
     let mut items: Vec<CleanupItem> = Vec::new();
     let mut found_bytes: u64 = 0;
     let mut warnings: Vec<String> = Vec::new();
+    let mut kept_checkouts = Vec::new();
 
     // ------------------------------------------------------------------
     // Phase 1 — collect work WITHOUT sizing.
@@ -609,50 +659,50 @@ pub fn run_scan(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        for spec in &rule.locations {
-            if let Some(path) = expand(spec.raw) {
-                // A scan has a drive scope. Fixed rules are absolute paths, so
-                // without this filter a folder-only scan (or a D:-only scan)
-                // would still surface C: caches the user did not select.
-                if !rule_path_allowed(cfg, &path) {
-                    continue;
-                }
-                let disp = display_path(&path);
-                if path.is_dir() {
-                    dir_jobs.push(PendingDir {
-                        path: path.clone(),
-                        disp,
-                        rule_id: rule.id.to_string(),
-                        label: rule.label.to_string(),
-                        category: rule.category,
-                        tier: rule.tier,
-                        regenerates: rule.regenerates,
-                        note: rule.note.to_string(),
-                        selected_by_default: rule.tier == SafetyTier::Safe,
-                        is_large_folder: false,
-                        dev: None,
-                    });
-                } else {
-                    // A file (e.g. `state.vscdb`): measure inline.
-                    let size = measure_file(&path);
-                    let item = CleanupItem {
-                        id: stable_id(&disp),
-                        rule_id: rule.id.to_string(),
-                        label: rule.label.to_string(),
-                        category: rule.category,
-                        tier: rule.tier,
-                        path: disp.clone(),
-                        size_bytes: size,
-                        regenerates: rule.regenerates,
-                        last_modified_secs: last_modified_secs(&path),
-                        note: rule.note.to_string(),
-                        selected_by_default: rule.tier == SafetyTier::Safe,
-                        dev: None,
-                    };
-                    found_bytes = found_bytes.saturating_add(size);
-                    on_event(ScanEvent::Found { item: item.clone() });
-                    items.push(item);
-                }
+        for path in rule_paths(rule) {
+            // A scan has a drive scope. Fixed rules are absolute paths, so
+            // without this filter a folder-only scan (or a D:-only scan)
+            // would still surface C: caches the user did not select.
+            if !rule_path_allowed(cfg, &path) {
+                continue;
+            }
+            let disp = display_path(&path);
+            if path.is_dir() {
+                dir_jobs.push(PendingDir {
+                    path: path.clone(),
+                    disp,
+                    rule_id: rule.id.to_string(),
+                    label: rule.label.to_string(),
+                    category: rule.category,
+                    tier: rule.tier,
+                    regenerates: rule.regenerates,
+                    note: rule.note.to_string(),
+                    selected_by_default: rule.tier == SafetyTier::Safe,
+                    is_large_folder: false,
+                    dev: None,
+                    git: None,
+                });
+            } else {
+                // A file (e.g. `state.vscdb`): measure inline.
+                let size = measure_file(&path);
+                let item = CleanupItem {
+                    id: stable_id(&disp),
+                    rule_id: rule.id.to_string(),
+                    label: rule.label.to_string(),
+                    category: rule.category,
+                    tier: rule.tier,
+                    path: disp.clone(),
+                    size_bytes: size,
+                    regenerates: rule.regenerates,
+                    last_modified_secs: last_modified_secs(&path),
+                    note: rule.note.to_string(),
+                    selected_by_default: rule.tier == SafetyTier::Safe,
+                    dev: None,
+                    git: None,
+                };
+                found_bytes = found_bytes.saturating_add(size);
+                on_event(ScanEvent::Found { item: item.clone() });
+                items.push(item);
             }
         }
     }
@@ -661,19 +711,60 @@ pub fn run_scan(
     // validated artifact folders, then work out which project each belongs to
     // and when that project was last worked on.
     if !cfg.project_scan_roots.is_empty() && !cancel.load(Ordering::Relaxed) {
-        let (artifacts, timed_out) = discover_with_progress(
+        let discovery = discover_with_progress(
             &cfg.project_scan_roots,
             cancel,
             found_bytes,
             cfg.walk_time_budget,
             on_event,
         );
-        if timed_out {
+        if discovery.timed_out {
             warnings.push(format!(
                 "Project scan stopped after {}s; some project folders may not be listed.",
                 cfg.walk_time_budget.as_secs()
             ));
         }
+        let mut removable: Vec<PathBuf> = Vec::new();
+        for found in inspect_checkouts(&discovery.git_dirs, found_bytes, on_event) {
+            if !found.risks.is_empty() {
+                kept_checkouts.push(found.kept());
+                continue;
+            }
+            let path = found.checkout.path;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            dir_jobs.push(PendingDir {
+                disp: display_path(&path),
+                rule_id: match found.info.kind {
+                    CheckoutKind::Worktree => worktrees::WORKTREE_RULE_ID,
+                    CheckoutKind::Clone => worktrees::CLONE_RULE_ID,
+                }
+                .to_string(),
+                label: match &found.info.branch {
+                    Some(branch) if *branch != name => format!("{name} · {branch}"),
+                    _ => name,
+                },
+                category: Category::Worktree,
+                tier: SafetyTier::Review,
+                regenerates: false,
+                note: checkout_note(&found.info),
+                selected_by_default: false,
+                is_large_folder: false,
+                dev: None,
+                git: Some(found.info),
+                path: path.clone(),
+            });
+            removable.push(path);
+        }
+        // A removable checkout already includes its own `node_modules`.
+        let artifacts: Vec<DevArtifact> = discovery
+            .artifacts
+            .into_iter()
+            .filter(|a| !removable.iter().any(|r| a.path.starts_with(r)))
+            .collect();
+
         on_event(ScanEvent::Progress {
             current_path: format!(
                 "Checking when {} project folder{} were last used…",
@@ -699,6 +790,7 @@ pub fn run_scan(
                 selected_by_default: false,
                 is_large_folder: false,
                 dev: Some(dev),
+                git: None,
             });
         }
     }
@@ -755,6 +847,7 @@ pub fn run_scan(
             selected_by_default: false,
             is_large_folder: true,
             dev: None,
+            git: None,
         });
     }
 
@@ -772,10 +865,10 @@ pub fn run_scan(
     // ------------------------------------------------------------------
     let file_items = items.len() as u32;
     let rules_total: u32 = file_items + dir_jobs.len() as u32;
+    let mut large: Vec<CleanupItem> = Vec::new();
     let job_paths: Vec<PathBuf> = dir_jobs.iter().map(|j| j.path.clone()).collect();
 
     {
-        let mut emitted_large = 0usize;
         // Build a `CleanupItem` for job `idx` once its `size` is known. Returns
         // `None` when a large-folder candidate is filtered out by the count cap
         // or the min-size threshold; rule-based dirs always pass. (Overlap dedup
@@ -783,16 +876,6 @@ pub fn run_scan(
         // Also records the item into `items` for final aggregation.
         let mut make_item = |idx: usize, size: u64| -> Option<CleanupItem> {
             let job = &dir_jobs[idx];
-
-            if job.is_large_folder {
-                if emitted_large >= cfg.max_large_folders {
-                    return None;
-                }
-                if size < MIN_LARGE_FOLDER_BYTES {
-                    return None;
-                }
-                emitted_large += 1;
-            }
 
             let item = CleanupItem {
                 id: stable_id(&job.disp),
@@ -807,7 +890,16 @@ pub fn run_scan(
                 note: job.note.clone(),
                 selected_by_default: job.selected_by_default,
                 dev: job.dev.clone(),
+                git: job.git.clone(),
             };
+            // Large folders wait until everything is sized. Emitting them as
+            // they finish kept the first N to complete, i.e. the *smallest*.
+            if job.is_large_folder {
+                if size >= MIN_LARGE_FOLDER_BYTES {
+                    large.push(item);
+                }
+                return None;
+            }
             items.push(item.clone());
             Some(item)
         };
@@ -823,6 +915,12 @@ pub fn run_scan(
             &mut make_item,
             &mut warnings,
         );
+    }
+    large.sort_by_key(|item| std::cmp::Reverse(item.size_bytes));
+    large.truncate(cfg.max_large_folders);
+    for item in large {
+        on_event(ScanEvent::Found { item: item.clone() });
+        items.push(item);
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -867,6 +965,7 @@ pub fn run_scan(
         groups,
         scanned_roots,
         warnings,
+        kept_checkouts,
     }
 }
 
@@ -921,7 +1020,7 @@ mod tests {
             }
         });
 
-        // Exactly one node_modules Found item, sized 30 bytes.
+        // Exactly one node_modules Found item, sized by its 30-byte file.
         assert_eq!(found_count, 1, "should find the single node_modules");
         let nm_items: Vec<&CleanupItem> = report
             .groups
@@ -930,7 +1029,7 @@ mod tests {
             .filter(|it| it.rule_id == "node-modules")
             .collect();
         assert_eq!(nm_items.len(), 1);
-        assert_eq!(nm_items[0].size_bytes, 30);
+        assert!((30..=4096).contains(&nm_items[0].size_bytes));
         assert_eq!(nm_items[0].category, Category::BuildArtifact);
         assert_eq!(nm_items[0].tier, SafetyTier::Review);
         assert!(!nm_items[0].selected_by_default);

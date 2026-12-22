@@ -12,12 +12,18 @@ pub mod dev;
 pub mod model;
 pub mod rules;
 pub mod scan;
+pub mod usage;
+pub mod worktrees;
 
 // Re-export the model data contracts (§3.1–§3.3).
-pub use model::{Category, CategoryGroup, CleanupItem, DevInfo, SafetyTier, ScanEvent, ScanReport};
+pub use model::{
+    Category, CategoryGroup, CheckoutKind, CleanupItem, DevInfo, GitInfo, KeptCheckout, SafetyTier,
+    ScanEvent, ScanReport,
+};
 
 // Re-export the primary entry points used by WS3.
 pub use detect::{
-    default_roots, detect_tools, mount_key, normalize_mount, path_is_on_drives, project_scan_roots,
+    default_roots, detect_tools, fixed_drive_roots, mount_key, normalize_mount, path_is_on_drives,
+    project_scan_roots,
 };
 pub use scan::{label_for, run_scan, ScanConfig};

@@ -29,6 +29,36 @@ pub fn expand(spec: &str) -> Option<PathBuf> {
     }
 }
 
+/// Like [`expand`], but a spec ending in `*` matches every sibling with that
+/// prefix (`…/iPhone-Temporary-Files*`). Only the last segment may be a glob.
+pub fn expand_all(spec: &str) -> Vec<PathBuf> {
+    let Some(stem) = spec.strip_suffix('*') else {
+        return expand(spec).into_iter().collect();
+    };
+    let Some(pattern) = expand_str(stem).map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let (Some(parent), Some(prefix)) = (pattern.parent(), pattern.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = prefix.to_string_lossy().to_lowercase();
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .starts_with(&prefix)
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
 /// Textual expansion without the existence check (kept separate so tests can
 /// assert the templating logic independently of the filesystem).
 fn expand_str(spec: &str) -> Option<String> {
@@ -47,6 +77,7 @@ fn expand_str(spec: &str) -> Option<String> {
                 "LOCALAPPDATA" => env_nonempty("LOCALAPPDATA")?,
                 "APPDATA" => env_nonempty("APPDATA")?,
                 "USERPROFILE" => env_nonempty("USERPROFILE")?,
+                "PROGRAMDATA" => env_nonempty("PROGRAMDATA")?,
                 _ => return None, // unknown variable
             };
             return Some(join_rest(&base, rest));
@@ -218,6 +249,31 @@ pub fn project_scan_roots() -> Vec<PathBuf> {
     }
 
     roots
+}
+
+/// Roots of every fixed local drive (`C:\`, `D:\`). Network, optical and
+/// removable drives are left out. Empty on other platforms.
+pub fn fixed_drive_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        const DRIVE_FIXED: u32 = 3;
+        (b'A'..=b'Z')
+            .map(|c| format!("{}:\\", c as char))
+            .filter(|root| {
+                let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+                // SAFETY: `wide` is a NUL-terminated UTF-16 string.
+                unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+            })
+            .map(PathBuf::from)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
 /// Normalize a path for display: forward slashes, per §7.

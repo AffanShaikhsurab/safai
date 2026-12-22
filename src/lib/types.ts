@@ -9,6 +9,7 @@ export type Category =
   | "temp"
   | "model"
   | "browser"
+  | "worktree"
   | "other";
 
 export type SafetyTier = "safe" | "review" | "caution";
@@ -27,6 +28,27 @@ export interface CleanupItem {
   selectedByDefault: boolean;
   /** Project context, only for dev-project artifacts (node_modules, target…). */
   dev?: DevInfo | null;
+  /** Set only for removable git worktrees and duplicate clones. */
+  git?: GitInfo | null;
+}
+
+/** Mirrors Rust `GitInfo`: a checkout that holds nothing unique. */
+export interface GitInfo {
+  kind: "worktree" | "clone";
+  /** Main checkout (worktrees) or remote (clones). */
+  repo: string;
+  /** null = detached HEAD. */
+  branch: string | null;
+  merged: boolean;
+  pushed: boolean;
+  lastActiveSecs: number | null;
+}
+
+/** A leftover checkout Safai won't remove, and why. */
+export interface KeptCheckout {
+  path: string;
+  branch: string | null;
+  reasons: string[];
 }
 
 /** Mirrors Rust `DevInfo`: which project a dev artifact belongs to. */
@@ -53,6 +75,7 @@ export interface ScanReport {
   groups: CategoryGroup[];
   scannedRoots: string[];
   warnings: string[];
+  keptCheckouts?: KeptCheckout[];
 }
 
 export type ScanEvent =
@@ -209,6 +232,8 @@ export interface ScheduleConfig {
   devCleanEnabled: boolean;
   /** Days without activity before a project counts as inactive (7–365). */
   devInactiveDays: number;
+  /** Autopilot may remove merged/pushed worktrees and duplicate clones. */
+  worktreeCleanEnabled: boolean;
 
   // Presence.
   autostart: boolean;

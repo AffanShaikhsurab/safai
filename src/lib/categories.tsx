@@ -83,6 +83,14 @@ const BrowserIcon = base(
     <path d="M12 3c3 3 3 15 0 18c-3-3-3-15 0-18z" />
   </>,
 );
+const BranchIcon = base(
+  <>
+    <circle cx="6" cy="5" r="2" />
+    <circle cx="6" cy="19" r="2" />
+    <circle cx="18" cy="8" r="2" />
+    <path d="M6 7v10M18 10c0 5-12 2-12 7" />
+  </>,
+);
 const StarIcon = base(
   <path d="M12 3l2.4 5.4L20 9.3l-4 3.9 1 5.6-5-2.9-5 2.9 1-5.6-4-3.9 5.6-.9z" />,
 );
@@ -129,6 +137,13 @@ const META: Record<Category, CategoryMeta> = {
     description:
       "Cached browser engines and runtimes (e.g. test browsers). Re-installed on demand.",
     Icon: BrowserIcon,
+  },
+  worktree: {
+    label: "Git Worktrees & Clones",
+    blurb: "Leftover agent checkouts with nothing unsaved in them.",
+    description:
+      "Extra checkouts that coding agents and tools left behind. Only ones with nothing uncommitted, and no files that exist only there, are listed.",
+    Icon: BranchIcon,
   },
   other: {
     label: "Other Large Items",

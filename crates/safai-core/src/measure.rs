@@ -19,6 +19,7 @@
 // panic on unreadable files/directories — they simply skip what they cannot
 // read.
 
+use crate::usage::{read_usage, Seen, UsageEntry};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -280,6 +281,10 @@ pub fn size_many(
     // Total outstanding tasks across all jobs (drives pool shutdown).
     let active = AtomicUsize::new(n);
 
+    // Package managers hard-link one file into many folders. Count it once per
+    // job, so a job's total is what the folder really occupies.
+    let seen = Seen::new();
+
     let injector: Injector<TaggedTask> = Injector::new();
     for (j, root) in roots.iter().enumerate() {
         injector.push((j, root.clone()));
@@ -298,6 +303,7 @@ pub fn size_many(
             let per_job_done = &*per_job_done;
             let progress = &*progress;
             let completed = &*completed;
+            let seen = &seen;
             s.spawn(move || {
                 size_many_worker(
                     worker,
@@ -310,10 +316,43 @@ pub fn size_many(
                     progress,
                     completed,
                     cancel,
+                    seen,
                 );
             });
         }
     });
+}
+
+/// A folder's entries with the space they occupy. Filesystems that can't report
+/// allocation or file ids (some USB and network drives) fall back to lengths.
+fn list_allocated(dir: &Path) -> Vec<UsageEntry> {
+    read_usage(dir).unwrap_or_else(|| {
+        crate::fast_readdir::read_dir_fast(dir)
+            .into_iter()
+            .filter_map(|e| {
+                Some(UsageEntry {
+                    name: e.path.file_name()?.to_string_lossy().into_owned(),
+                    is_dir: e.is_dir,
+                    allocated: e.size,
+                    file_id: 0,
+                })
+            })
+            .collect()
+    })
+}
+
+/// Bytes one folder occupies on disk, counting hard-linked files once.
+pub fn allocated_size(path: &Path, cancel: &AtomicBool) -> u64 {
+    let total = [AtomicU64::new(0)];
+    size_many(
+        &[path.to_path_buf()],
+        cancel,
+        &AtomicU64::new(0),
+        &AtomicUsize::new(0),
+        &total,
+        &[AtomicBool::new(false)],
+    );
+    total[0].load(Ordering::Relaxed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,6 +367,7 @@ fn size_many_worker(
     progress: &AtomicU64,
     completed: &AtomicUsize,
     cancel: &AtomicBool,
+    seen: &Seen,
 ) {
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -336,19 +376,18 @@ fn size_many_worker(
 
         match find_tagged_task(&worker, injector, stealers) {
             Some((job, dir)) => {
-                let entries = crate::fast_readdir::read_dir_fast(&dir);
                 let mut local: u64 = 0;
 
-                for (i, entry) in entries.iter().enumerate() {
+                for (i, entry) in list_allocated(&dir).into_iter().enumerate() {
                     if i % CANCEL_CHECK_STRIDE == 0 && cancel.load(Ordering::Relaxed) {
                         break;
                     }
                     if entry.is_dir {
                         active.fetch_add(1, Ordering::SeqCst);
                         per_job_active[job].fetch_add(1, Ordering::SeqCst);
-                        worker.push((job, entry.path.clone()));
-                    } else {
-                        local = local.saturating_add(entry.size);
+                        worker.push((job, dir.join(&entry.name)));
+                    } else if entry.allocated > 0 && seen.first_time(job, entry.file_id) {
+                        local = local.saturating_add(entry.allocated);
                     }
                 }
 
@@ -545,6 +584,20 @@ mod tests {
         assert_eq!(total, 10 + 25 + 100 + 5);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn allocated_size_counts_hard_links_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("store")).unwrap();
+        let file = tmp.path().join("store").join("a.bin");
+        fs::write(&file, vec![1u8; 1 << 20]).unwrap();
+        for i in 0..5 {
+            fs::hard_link(&file, tmp.path().join(format!("link{i}"))).unwrap();
+        }
+        let size = allocated_size(tmp.path(), &AtomicBool::new(false));
+        assert!(((1 << 20)..(2 << 20)).contains(&size), "{size}");
+    }
+
     #[test]
     fn dir_size_cancelled_returns_partial_not_panic() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -645,12 +698,21 @@ mod tests {
             &per_job_done,
         );
 
-        assert_eq!(per_job_total[0].load(Ordering::Relaxed), 50, "job a total");
-        assert_eq!(per_job_total[1].load(Ordering::Relaxed), 7, "job b total");
+        // Space on disk, so rounded up by however the filesystem stores it.
+        let (a, b) = (
+            per_job_total[0].load(Ordering::Relaxed),
+            per_job_total[1].load(Ordering::Relaxed),
+        );
+        assert!((50..=16 * 1024).contains(&a), "job a total {a}");
+        assert!((7..=8 * 1024).contains(&b), "job b total {b}");
         assert!(per_job_done[0].load(Ordering::Acquire), "job a done");
         assert!(per_job_done[1].load(Ordering::Acquire), "job b done");
         assert_eq!(completed.load(Ordering::Relaxed), 2, "both jobs completed");
-        assert_eq!(progress.load(Ordering::Relaxed), 57, "global bytes total");
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            a + b,
+            "global bytes total"
+        );
     }
 
     #[test]

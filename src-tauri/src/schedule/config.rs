@@ -127,6 +127,9 @@ pub struct ScheduleConfig {
     pub dev_clean_enabled: bool,
     /// Days without any activity before a project counts as inactive.
     pub dev_inactive_days: u32,
+    /// Autopilot may remove leftover git worktrees and duplicate clones whose
+    /// work is merged or pushed. Its own consent switch, like the one above.
+    pub worktree_clean_enabled: bool,
 
     // -- Presence --------------------------------------------------------
     /// Register the app to launch at logon (hidden, straight to the tray).
@@ -160,6 +163,7 @@ impl Default for ScheduleConfig {
             to_recycle_bin: true,
             dev_clean_enabled: false,
             dev_inactive_days: DEFAULT_DEV_INACTIVE_DAYS,
+            worktree_clean_enabled: false,
             autostart: false,
             minimize_to_tray: true,
             notify: true,

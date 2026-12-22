@@ -48,6 +48,7 @@ pub mod measure;
 pub mod output;
 pub mod processor;
 pub mod traversal;
+pub mod usage;
 pub mod walker;
 
 // Re-export main types for convenience
@@ -58,4 +59,4 @@ pub use fast_readdir::{read_dir_fast, FastEntry};
 pub use output::Format;
 
 // Re-export the cleanup measure helpers used by the rules engine (WS2).
-pub use measure::{dir_size, dir_size_into, size_many, walk_pruned, WalkOptions};
+pub use measure::{allocated_size, dir_size, dir_size_into, size_many, walk_pruned, WalkOptions};

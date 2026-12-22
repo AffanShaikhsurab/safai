@@ -703,6 +703,33 @@ const Automation: Component = () => {
 
             <div class="set-row">
               <div>
+                <div class="rl">Finished git worktrees</div>
+                <div class="rd">
+                  Checkouts that agents left behind, once their work is merged
+                  or pushed and they have been unused for 3 days. Anything with
+                  unsaved work or unique files stays.
+                </div>
+              </div>
+              <span
+                class="switch"
+                data-on={cfg()!.worktreeCleanEnabled ? "true" : "false"}
+                role="switch"
+                aria-checked={cfg()!.worktreeCleanEnabled}
+                aria-label="Autopilot may remove finished git worktrees"
+              >
+                <input
+                  type="checkbox"
+                  class="sr-check"
+                  checked={cfg()!.worktreeCleanEnabled}
+                  onChange={(e) =>
+                    void patch({ worktreeCleanEnabled: e.currentTarget.checked })
+                  }
+                />
+              </span>
+            </div>
+
+            <div class="set-row">
+              <div>
                 <div class="rl">Per-run limit</div>
                 <div class="rd">
                   A single automatic cleanup stops after this much. Largest items

@@ -8,6 +8,10 @@
 //!
 //! Rules never touch the filesystem themselves; `scan.rs` drives them.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use crate::detect::{display_path, expand_all, fixed_drive_roots};
 use crate::model::{Category, SafetyTier};
 
 /// A fixed known path, expressed with env tokens understood by
@@ -49,6 +53,80 @@ pub struct CleanupRule {
     pub note: &'static str,
     /// Gate: only surface this rule when the named tool is on PATH.
     pub requires_tool: Option<&'static str>,
+}
+
+/// Every existing path a rule covers right now: its fixed locations plus, for
+/// package managers, wherever the user moved the cache to.
+pub fn rule_paths(rule: &CleanupRule) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = rule
+        .locations
+        .iter()
+        .flat_map(|spec| expand_all(spec.raw))
+        .collect();
+    out.extend(relocated_caches(rule.id));
+    let mut seen = HashSet::new();
+    out.retain(|p| seen.insert(display_path(p).to_lowercase()));
+    out
+}
+
+/// Is `path` exactly one of the places rule `id` covers? This lets the delete
+/// engine clean a rule's own location outside the usual roots (a store on
+/// another drive, `ProgramData`) without opening those folders up in general.
+pub fn is_rule_path(id: &str, path: &Path) -> bool {
+    let want = display_path(path).trim_end_matches('/').to_lowercase();
+    all_rules()
+        .iter()
+        .filter(|r| r.id == id)
+        .flat_map(rule_paths)
+        .any(|p| display_path(&p).to_lowercase() == want)
+}
+
+/// Value of `key` in the user's `~/.npmrc`.
+fn npmrc_value(key: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")?;
+    let text = std::fs::read_to_string(PathBuf::from(home).join(".npmrc")).ok()?;
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| PathBuf::from(v.trim().trim_matches('"')))
+}
+
+/// Caches that aren't where the tool puts them by default. Developers move
+/// these off a full C: drive, and safai then used to stop seeing them.
+fn relocated_caches(id: &str) -> Vec<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let candidates: Vec<Option<PathBuf>> = match id {
+        "npm-cache" => vec![var("npm_config_cache"), npmrc_value("cache")],
+        "uv-cache" => vec![var("UV_CACHE_DIR")],
+        "pip-cache" => vec![var("PIP_CACHE_DIR")],
+        "yarn-cache" => vec![var("YARN_CACHE_FOLDER")],
+        "bun-cache" => vec![var("BUN_INSTALL_CACHE_DIR")],
+        "playwright-browsers" => vec![var("PLAYWRIGHT_BROWSERS_PATH")],
+        "gradle-caches" => vec![var("GRADLE_USER_HOME").map(|p| p.join("caches"))],
+        "electron-cache" => vec![var("ELECTRON_CACHE"), var("ELECTRON_BUILDER_CACHE")],
+        "pnpm-store" => {
+            let mut stores = vec![
+                var("npm_config_store_dir"),
+                npmrc_value("store-dir"),
+                var("XDG_DATA_HOME").map(|p| p.join("pnpm").join("store")),
+            ];
+            // pnpm makes one store per drive so that it can hard-link.
+            stores.extend(
+                fixed_drive_roots()
+                    .into_iter()
+                    .map(|d| Some(d.join(".pnpm-store"))),
+            );
+            stores
+        }
+        _ => Vec::new(),
+    };
+    // A cache is a folder with a name: ignore blank, relative and drive-root
+    // values, so a stray setting can never point the cleaner at `D:\\`.
+    candidates
+        .into_iter()
+        .flatten()
+        .filter(|p| p.is_absolute() && p.is_dir() && !crate::dev::is_home_or_root(p))
+        .collect()
 }
 
 /// The full seed rule set. Order is roughly by category for stable output.
@@ -125,16 +203,44 @@ pub fn all_rules() -> Vec<CleanupRule> {
             id: "pnpm-store",
             label: "pnpm content store",
             category: Category::PackageCache,
-            tier: SafetyTier::Safe,
+            tier: SafetyTier::Caution,
             locations: vec![
                 PathSpec::new("%LOCALAPPDATA%/pnpm/store"),
-                PathSpec::new("%LOCALAPPDATA%/pnpm-cache"),
+                PathSpec::new("%USERPROFILE%/.local/share/pnpm/store"),
+            ],
+            pattern: None,
+            regenerates: false,
+            note: "pnpm's package store. Run `pnpm store prune` instead: it removes \
+                   only what no project uses. Newer pnpm versions link every \
+                   project's node_modules into this folder, so deleting it can \
+                   break them all until each is reinstalled.",
+            requires_tool: Some("pnpm"),
+        },
+        CleanupRule {
+            id: "pnpm-metadata",
+            label: "pnpm metadata cache",
+            category: Category::PackageCache,
+            tier: SafetyTier::Safe,
+            locations: vec![PathSpec::new("%LOCALAPPDATA%/pnpm-cache")],
+            pattern: None,
+            regenerates: true,
+            note: "Package metadata pnpm downloaded. Refetched when needed.",
+            requires_tool: Some("pnpm"),
+        },
+        CleanupRule {
+            id: "electron-cache",
+            label: "Electron download cache",
+            category: Category::PackageCache,
+            tier: SafetyTier::Safe,
+            locations: vec![
+                PathSpec::new("%LOCALAPPDATA%/electron/Cache"),
+                PathSpec::new("%LOCALAPPDATA%/electron-builder/Cache"),
             ],
             pattern: None,
             regenerates: true,
-            note: "pnpm's global content-addressable package store. Safe to \
-                   remove; pnpm refetches packages on the next install.",
-            requires_tool: Some("pnpm"),
+            note: "Electron binaries and packaging tools. Downloaded again by the \
+                   next Electron install or build.",
+            requires_tool: None,
         },
         CleanupRule {
             id: "yarn-cache",
@@ -222,6 +328,56 @@ pub fn all_rules() -> Vec<CleanupRule> {
                    running process are skipped automatically.",
             requires_tool: None,
         },
+        CleanupRule {
+            id: "apple-device-temp",
+            label: "iPhone update leftovers",
+            category: Category::Temp,
+            tier: SafetyTier::Review,
+            locations: vec![
+                PathSpec::new("%PROGRAMDATA%/Apple/AMPDevicesAgent/iPhone-Temporary-Files*"),
+                PathSpec::new("%APPDATA%/Apple Computer/iTunes/iPhone Software Updates"),
+            ],
+            pattern: None,
+            regenerates: true,
+            note: "iOS firmware the Apple Devices app unpacked for an update or \
+                   restore and never cleaned up, often 10 GB per attempt. Don't \
+                   remove it while a phone is being updated.",
+            requires_tool: None,
+        },
+        // ---------------------------------------------------------------
+        // Coding agents.
+        // ---------------------------------------------------------------
+        CleanupRule {
+            id: "agent-snapshots",
+            label: "Agent undo snapshots",
+            category: Category::EditorStorage,
+            tier: SafetyTier::Review,
+            locations: vec![
+                PathSpec::new("%USERPROFILE%/.local/share/opencode/snapshot"),
+                PathSpec::new("%USERPROFILE%/.local/share/kilo/snapshot"),
+            ],
+            pattern: None,
+            regenerates: false,
+            note: "Copies of your projects that coding agents keep to undo their \
+                   edits. Your code is not affected, but undo stops working for \
+                   past sessions.",
+            requires_tool: None,
+        },
+        CleanupRule {
+            id: "agent-transcripts",
+            label: "Agent session transcripts",
+            category: Category::EditorStorage,
+            tier: SafetyTier::Caution,
+            locations: vec![
+                PathSpec::new("%USERPROFILE%/.claude/projects"),
+                PathSpec::new("%USERPROFILE%/.codex/sessions"),
+            ],
+            pattern: None,
+            regenerates: false,
+            note: "Past Claude Code and Codex conversations. Removing them means \
+                   those sessions can't be resumed or searched.",
+            requires_tool: None,
+        },
         // ---------------------------------------------------------------
         // Editor storage.
         // ---------------------------------------------------------------
@@ -249,6 +405,24 @@ pub fn all_rules() -> Vec<CleanupRule> {
                    files, view layout, some extension state). Removing it resets \
                    UI state but not your code. Contains user data, so it is \
                    never pre-selected.",
+            requires_tool: None,
+        },
+        CleanupRule {
+            id: "editor-extension-downloads",
+            label: "Editor extension installers",
+            category: Category::EditorStorage,
+            tier: SafetyTier::Safe,
+            locations: vec![
+                PathSpec::new("%APPDATA%/Code/CachedExtensionVSIXs"),
+                PathSpec::new("%APPDATA%/Cursor/CachedExtensionVSIXs"),
+                PathSpec::new("%APPDATA%/Windsurf/CachedExtensionVSIXs"),
+                PathSpec::new("%APPDATA%/Trae/CachedExtensionVSIXs"),
+                PathSpec::new("%APPDATA%/Kiro/CachedExtensionVSIXs"),
+                PathSpec::new("%APPDATA%/VSCodium/CachedExtensionVSIXs"),
+            ],
+            pattern: None,
+            regenerates: true,
+            note: "Installers of extensions that are already installed.",
             requires_tool: None,
         },
         CleanupRule {
