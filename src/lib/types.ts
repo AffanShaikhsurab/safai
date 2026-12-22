@@ -167,6 +167,18 @@ export interface ScanRequest {
   deep: boolean;
 }
 
+/** The newest scan, kept by the backend across restarts. */
+export interface SavedScan {
+  /** Unix seconds. */
+  savedAt: number;
+  report: ScanReport;
+}
+
+export interface RecycleBin {
+  bytes: number;
+  items: number;
+}
+
 export interface ToolInfo {
   id: string;
   label: string;
@@ -286,4 +298,36 @@ export interface AutomationStatus {
   onBattery: boolean;
   cadenceLabel: string;
   progress: AutomationProgress;
+}
+
+// ---------------------------------------------------------------------------
+// Storage map
+// ---------------------------------------------------------------------------
+
+export interface UsageGroup {
+  kind: string;
+  label: string;
+  bytes: number;
+  /** Largest first, capped by the backend. */
+  folders: { path: string; bytes: number }[];
+}
+
+export interface DriveUsageMap {
+  /** e.g. `"C:/"`. */
+  root: string;
+  countedBytes: number;
+  unreadableFolders: number;
+  groups: UsageGroup[];
+}
+
+export interface StorageMap {
+  /** Unix seconds. */
+  savedAt: number;
+  drives: DriveUsageMap[];
+}
+
+export interface UsageProgress {
+  bytes: number;
+  files: number;
+  currentPath: string;
 }

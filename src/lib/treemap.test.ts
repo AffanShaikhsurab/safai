@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { squarify, type TreemapInput } from "./treemap";
-import { categoryColor, layoutFamily, needsDarkInk } from "./layout";
+import { needsDarkInk, rankColor } from "./colors";
 
 const item = (id: string, value: number): TreemapInput => ({ id, value });
 
@@ -120,39 +120,24 @@ describe("squarify", () => {
   });
 });
 
-describe("layoutFamily", () => {
-  // Nebula and Void must resolve to the same family: they're specified as one
-  // design in two palettes, and branching them apart is the failure this
-  // indirection exists to make impossible.
-  it("groups nebula and void together", () => {
-    expect(layoutFamily("nebula")).toBe("sky");
-    expect(layoutFamily("void")).toBe("sky");
-    expect(layoutFamily("nebula")).toBe(layoutFamily("void"));
-  });
-
-  it("puts pulsar in its own family", () => {
-    expect(layoutFamily("pulsar")).toBe("dense");
-  });
-});
-
-describe("categoryColor", () => {
+describe("rankColor", () => {
   it("gives every theme its own ramp", () => {
-    expect(categoryColor("nebula", 0)).not.toBe(categoryColor("void", 0));
-    expect(categoryColor("void", 0)).not.toBe(categoryColor("pulsar", 0));
+    expect(rankColor("nebula", 0)).not.toBe(rankColor("void", 0));
+    expect(rankColor("void", 0)).not.toBe(rankColor("pulsar", 0));
   });
 
-  it("wraps rather than returning undefined past the end of the ramp", () => {
-    expect(categoryColor("nebula", 99)).toMatch(/^#[0-9a-f]{6}$/i);
+  it("reuses the last colour past the end of the ramp", () => {
+    expect(rankColor("nebula", 99)).toMatch(/^#[0-9a-f]{6}$/i);
   });
 
   it("is stable for the same index", () => {
-    expect(categoryColor("nebula", 2)).toBe(categoryColor("nebula", 2));
+    expect(rankColor("nebula", 2)).toBe(rankColor("nebula", 2));
   });
 
   it("uses true greys for void, not desaturated blues", () => {
     // The premise of Void is that the hue is gone, so R, G and B should match.
     for (let i = 0; i < 7; i++) {
-      const hex = categoryColor("void", i).replace("#", "");
+      const hex = rankColor("void", i).replace("#", "");
       const r = hex.slice(0, 2);
       const g = hex.slice(2, 4);
       expect(g).toBe(r);
@@ -168,8 +153,8 @@ describe("needsDarkInk", () => {
 
   it("handles the brightest entry of each ramp", () => {
     // Guards the treemap label contrast flip across all three themes.
-    expect(needsDarkInk(categoryColor("void", 0))).toBe(true);
-    expect(needsDarkInk(categoryColor("nebula", 6))).toBe(false);
+    expect(needsDarkInk(rankColor("void", 0))).toBe(true);
+    expect(needsDarkInk(rankColor("nebula", 6))).toBe(false);
   });
 
   it("degrades safely on a malformed colour", () => {

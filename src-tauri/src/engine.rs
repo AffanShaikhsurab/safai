@@ -309,17 +309,7 @@ pub fn prepare_scan(request: &ScanRequest) -> Result<PreparedScan> {
 /// Commit a completed scan: replace the id map and the deletion allow-list
 /// atomically from the UI's point of view (the caller holds the activity gate).
 pub fn commit_scan(state: &SafaiState, prepared: &PreparedScan, report: &ScanReport) {
-    {
-        let mut roots = state.allowed_roots.lock().unwrap();
-        *roots = prepared.allowed_roots.clone();
-    }
-    let mut items = state.last_items.lock().unwrap();
-    items.clear();
-    for group in &report.groups {
-        for item in &group.items {
-            items.insert(item.id.clone(), item.clone());
-        }
-    }
+    state.remember_scan(report, prepared.allowed_roots.clone());
 }
 
 #[cfg(test)]

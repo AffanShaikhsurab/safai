@@ -3,42 +3,43 @@
 // simpler than context. It's created inside `createRoot` so the `createMemo`
 // selectors have a stable owner and don't leak.
 
-import { createEffect, createMemo, createRoot, on } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal, on } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AutomationProgress,
   AutomationStatus,
-  Category,
   CleanupItem,
   DeleteEvent,
   DriveEntry,
-  DriveInfo,
+  RecycleBin,
   RuleInfo,
-  SafetyTier,
   ScanEvent,
   ScanReport,
   ScanRequest,
   ScheduleConfig,
-  ToolInfo,
+  StorageMap,
 } from "../lib/types";
 import { DEFAULT_STATS, saveStats, type LifetimeStats } from "../lib/stats";
 import { formatBytes } from "../lib/format";
 import { notify } from "../lib/notify";
 import {
   automationStatus,
+  cancelWork,
   cleanupRules,
   defaultRoots,
   deleteItems,
-  driveInfo,
+  lastScan,
+  lastStorageMap,
   listDrives,
+  mapStorage,
+  recycleBin,
   runAutomationNow,
   scan,
   setAutomationConfig,
   setUiEngaged,
   stopAutomation,
 } from "../lib/tauri";
-import { loadLastReport, saveLastReport } from "../lib/report";
 import {
   mountOfPath,
   reconcileScope,
@@ -49,6 +50,7 @@ import {
   groupProjects,
   selectionForThreshold,
 } from "../lib/devprojects";
+import { defaultSelection } from "../lib/review";
 import { saveDevInactiveDays } from "../lib/prefs";
 import { isUiEngaged, shouldParkAtResults } from "../lib/automation";
 import {
@@ -69,9 +71,22 @@ import {
 export type Phase = "welcome" | "scanning" | "results" | "cleaning" | "done";
 
 /** Top-level navigation sections (sidebar). */
-export type View = "dashboard" | "clean" | "automation" | "settings";
+export type View = "clean" | "storage" | "automation" | "settings";
 
+/** The Storage screen's data. Lives here so leaving it doesn't stop it. */
+export interface StorageState {
+  map: StorageMap | null;
+  running: boolean;
+  bytes: number;
+  files: number;
+  path: string;
+}
 
+/** A problem the user should know about, shown until dismissed. */
+export interface Problem {
+  title: string;
+  detail: string;
+}
 
 /** A single item that couldn't be removed, with the reason why. */
 export interface SkippedItem {
@@ -114,14 +129,20 @@ export interface AppState {
   foundByDrive: Record<string, number>;
   /** Reclaimed bytes per mount during a cleanup. */
   reclaimedByDrive: Record<string, number>;
-  /** Drive snapshot after the most recent cleanup. */
-  drivesAfter: DriveEntry[];
-  tools: ToolInfo[];
+  recycleBin: RecycleBin | null;
+  problem: Problem | null;
   report: ScanReport | null;
   selected: Record<string, boolean>;
   progress: Progress;
-  driveBefore: DriveInfo | null;
-  driveAfter: DriveInfo | null;
+  /** Drive snapshot from just before the most recent cleanup. */
+  drivesBefore: DriveEntry[];
+  /** Whether the most recent cleanup used the Recycle Bin. */
+  cleanedToBin: boolean;
+  /** ... and the user has emptied it since. */
+  binEmptied: boolean;
+  /** The user asked the running scan or cleanup to stop. */
+  stopping: boolean;
+  storage: StorageState;
   stats: LifetimeStats;
   theme: ThemeName;
   /** Night-sky tuning. Only meaningful for the `nebula` and `void` themes. */
@@ -136,6 +157,8 @@ export interface AppState {
    * Dashboard and back must not reset it to 0.
    */
   scanStartedAt: number;
+  /** Unix seconds when `report` was made, or null without one. */
+  scannedAt: number | null;
   /**
    * Backend automation status. `null` until the first hydrate; the Automation
    * screen renders a loading state rather than guessing at defaults, since the
@@ -168,7 +191,7 @@ function emptyProgress(): Progress {
 
 function createAppStore() {
   const [state, setState] = createStore<AppState>({
-    view: "dashboard",
+    view: "clean",
     phase: "welcome",
     roots: [],
     drives: [],
@@ -178,30 +201,49 @@ function createAppStore() {
     driveFilter: null,
     foundByDrive: {},
     reclaimedByDrive: {},
-    drivesAfter: [],
-    tools: [],
+    recycleBin: null,
+    problem: null,
     report: null,
     selected: {},
     progress: emptyProgress(),
-    driveBefore: null,
-    driveAfter: null,
+    drivesBefore: [],
+    cleanedToBin: true,
+    binEmptied: false,
+    stopping: false,
+    storage: { map: null, running: false, bytes: 0, files: 0, path: "" },
     stats: { ...DEFAULT_STATS },
     theme: DEFAULT_THEME,
     sky: { ...DEFAULT_SKY },
     deepScan: DEFAULT_SCAN_PREFS.deepScan,
     toRecycleBin: DEFAULT_SCAN_PREFS.toRecycleBin,
     scanStartedAt: 0,
+    scannedAt: null,
     automation: null,
     rules: [],
     devInactiveDays: DEFAULT_INACTIVE_DAYS,
   });
+
+  // Has anyone touched the window lately? See `isUiEngaged`.
+  const [active, setActive] = createSignal(false);
+  let lapse: ReturnType<typeof setTimeout> | undefined;
+  for (const type of ["pointerdown", "keydown", "wheel"]) {
+    window.addEventListener(
+      type,
+      () => {
+        setActive(true);
+        clearTimeout(lapse);
+        lapse = setTimeout(() => setActive(false), 10 * 60_000);
+      },
+      { passive: true },
+    );
+  }
 
   // Keep the backend's view of "the user is busy" in sync with the flow, so the
   // scheduler defers instead of invalidating a live selection.
   // Best-effort: a failed IPC call here must not break navigation.
   createEffect(
     on(
-      () => isUiEngaged(state.phase, state.view),
+      () => isUiEngaged(state.phase, state.view, active()),
       (engaged) => void setUiEngaged(engaged).catch(() => {}),
     ),
   );
@@ -249,37 +291,9 @@ function createAppStore() {
     applyDevThreshold();
   }
 
-  /** Toggle every artifact of one project. */
-  function toggleProject(root: string, on: boolean) {
-    setState(
-      produce((s) => {
-        for (const item of allItems()) {
-          if (item.dev?.projectRoot === root) s.selected[item.id] = on;
-        }
-      }),
-    );
-  }
-
   // ---- Actions ----
   function setPhase(phase: Phase) {
     setState("phase", phase);
-  }
-
-  function setRoots(roots: string[]) {
-    setState("roots", roots);
-  }
-
-  function addRoot(root: string) {
-    if (!state.roots.includes(root)) {
-      setState("roots", state.roots.length, root);
-    }
-  }
-
-  function removeRoot(root: string) {
-    setState(
-      "roots",
-      state.roots.filter((r) => r !== root),
-    );
   }
 
   // ---- Drive scope -------------------------------------------------------
@@ -294,26 +308,6 @@ function createAppStore() {
       allDrives: state.allDrives,
       folders: state.folders,
     };
-  }
-
-  /** Point the shell header at the system drive, or the first selected one. */
-  function refreshPrimaryDrive() {
-    const selected = state.drives.filter(
-      (d) => d.readable && state.selectedDrives.includes(d.mount),
-    );
-    const primary =
-      selected.find((d) => d.system) ??
-      selected[0] ??
-      state.drives.find((d) => d.system && d.readable) ??
-      state.drives.find((d) => d.readable) ??
-      state.drives[0];
-    if (primary) {
-      setDriveBefore({
-        mount: primary.mount,
-        freeBytes: primary.freeBytes,
-        totalBytes: primary.totalBytes,
-      });
-    }
   }
 
   /**
@@ -342,7 +336,6 @@ function createAppStore() {
           s.selectedDrives = reconciled.selectedDrives;
           s.allDrives = reconciled.allDrives;
           s.folders = reconciled.folders;
-          s.drivesAfter = drives;
         }),
       );
 
@@ -364,8 +357,6 @@ function createAppStore() {
       // drive is the only genuinely new multi-minute cost.
       const firstMultiDriveRun =
         !saved && reconciled.selectedDrives.length > 1;
-
-      refreshPrimaryDrive();
 
       // Non-Windows / no volume enumeration: fall back to the profile folders
       // so Safai remains usable as a folder scanner.
@@ -399,7 +390,6 @@ function createAppStore() {
       }),
     );
     persistScope(currentScope());
-    refreshPrimaryDrive();
   }
 
   function setAllDrives(selected: boolean) {
@@ -413,7 +403,6 @@ function createAppStore() {
       }),
     );
     persistScope(currentScope());
-    refreshPrimaryDrive();
   }
 
   function addFolder(folder: string) {
@@ -443,18 +432,6 @@ function createAppStore() {
 
   function setDriveFilter(mount: string | null) {
     setState("driveFilter", mount);
-  }
-
-  function setTools(tools: ToolInfo[]) {
-    setState("tools", tools);
-  }
-
-  function setDriveBefore(info: DriveInfo) {
-    setState("driveBefore", info);
-  }
-
-  function setDriveAfter(info: DriveInfo) {
-    setState("driveAfter", info);
   }
 
   // ---- Navigation + persistent lifetime stats ----
@@ -519,6 +496,7 @@ function createAppStore() {
       lastScanAt: Math.floor(Date.now() / 1000),
     };
     setState("stats", next);
+    setState("scannedAt", next.lastScanAt);
     void saveStats(next);
   }
 
@@ -543,13 +521,35 @@ function createAppStore() {
         s.report = null;
         s.selected = {};
         s.progress = emptyProgress();
-        s.driveAfter = null;
-        s.drivesAfter = [];
         s.scanStartedAt = Date.now();
         s.phase = "scanning";
+        s.stopping = false;
+        s.problem = null;
         s.driveFilter = null;
         s.foundByDrive = {};
         s.reclaimedByDrive = {};
+      }),
+    );
+  }
+
+  // A scan streams thousands of findings. Applying each one would re-render the
+  // screen per item, so they are collected and applied ten times a second.
+  let pending: CleanupItem[] = [];
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function flushFound() {
+    if (flushTimer !== null) clearTimeout(flushTimer);
+    flushTimer = null;
+    const items = pending;
+    pending = [];
+    if (items.length === 0) return;
+    setState(
+      produce((s) => {
+        s.progress.itemCount += items.length;
+        for (const item of items) {
+          const mount = mountOfPath(item.path) ?? "other";
+          s.foundByDrive[mount] = (s.foundByDrive[mount] ?? 0) + item.sizeBytes;
+        }
       }),
     );
   }
@@ -571,18 +571,11 @@ function createAppStore() {
         );
         break;
       case "found":
-        setState(
-          produce((s) => {
-            const item = event.data.item;
-            s.selected[item.id] = item.selectedByDefault;
-            s.progress.itemCount += 1;
-            const mount = mountOfPath(item.path) ?? "other";
-            s.foundByDrive[mount] =
-              (s.foundByDrive[mount] ?? 0) + item.sizeBytes;
-          }),
-        );
+        pending.push(event.data.item);
+        flushTimer ??= setTimeout(flushFound, 100);
         break;
       case "finished":
+        flushFound();
         setState(
           produce((s) => {
             s.progress.foundBytes = event.data.totalReclaimableBytes;
@@ -593,68 +586,105 @@ function createAppStore() {
     }
   }
 
-  /**
-   * Store the final report and initialize per-item selection from
-   * `selectedByDefault` (preserving any default already set from a `found`
-   * event). Moves the app to the results phase.
-   */
-  function setReport(report: ScanReport) {
-    // Sort largest-first so the biggest wins are easiest to find: categories
-    // by total size, and items within each category by their own size.
-    for (const group of report.groups) {
-      group.items.sort((a, b) => b.sizeBytes - a.sizeBytes);
-    }
-    report.groups.sort((a, b) => b.totalBytes - a.totalBytes);
-
+  /** Show `report` with the usual boxes ticked. */
+  function adoptReport(report: ScanReport) {
+    const now = Math.floor(Date.now() / 1000);
     setState(
       produce((s) => {
         s.report = report;
-        for (const group of report.groups) {
-          for (const item of group.items) {
-            if (!(item.id in s.selected)) {
-              s.selected[item.id] = item.selectedByDefault;
-            }
-          }
-        }
-        s.phase = "results";
+        s.selected = defaultSelection(report, s.devInactiveDays, now);
       }),
-    );
-    applyDevThreshold();
-    const itemCount = report.groups.reduce((n, g) => n + g.items.length, 0);
-    recordScan(report.totalReclaimableBytes, itemCount);
-    // Persist the report locally so the Dashboard breakdown survives a restart.
-    void saveLastReport(report);
-    void notify(
-      "Scan complete",
-      itemCount > 0
-        ? `Found ${formatBytes(report.totalReclaimableBytes)} of reclaimable space across ${itemCount} item${itemCount === 1 ? "" : "s"}.`
-        : "No reclaimable space found — your disk is tidy.",
     );
   }
 
-  /**
-   * Restore a persisted scan report on launch (Dashboard breakdown, etc.).
-   * Unlike `setReport`, this does NOT change the phase, record stats, or fire a
-   * notification — it only rehydrates `state.report` and per-item selection.
-   * Skipped if a fresh report is already present (e.g. a scan finished first).
-   */
-  async function hydrateLastReport() {
-    if (state.report) return;
-    const cached = await loadLastReport();
-    if (!cached || state.report) return;
-    const report = cached.report;
-    setState(
-      produce((s) => {
-        s.report = report;
-        for (const group of report.groups) {
-          for (const item of group.items) {
-            if (!(item.id in s.selected)) {
-              s.selected[item.id] = item.selectedByDefault;
-            }
-          }
-        }
-      }),
+  /** Store a finished scan and move on to the results. */
+  function setReport(report: ScanReport) {
+    adoptReport(report);
+    setPhase("results");
+    const itemCount = report.groups.reduce((n, g) => n + g.items.length, 0);
+    recordScan(report.totalReclaimableBytes, itemCount);
+    void notify(
+      "Scan finished",
+      itemCount > 0
+        ? `${formatBytes(reclaimableSelectedBytes())} is ready to free up. Nothing is deleted until you say so.`
+        : "Nothing to clean up. Your drives are tidy.",
     );
+  }
+
+  /** Bring back the last scan on launch, unless a new one already started. */
+  async function hydrateLastReport() {
+    try {
+      const saved = await lastScan();
+      if (!saved || state.report || state.phase !== "welcome") return;
+      if (
+        saved.report.groups.length === 0 &&
+        !saved.report.keptCheckouts?.length
+      ) {
+        return;
+      }
+      adoptReport(saved.report);
+      setState("scannedAt", saved.savedAt);
+      setPhase("results");
+    } catch (e) {
+      console.error("loading the last scan failed", e);
+    }
+  }
+
+  async function binWasEmptied() {
+    setState("binEmptied", true);
+    await hydrateDrives();
+  }
+
+  async function refreshRecycleBin() {
+    try {
+      setState("recycleBin", await recycleBin());
+    } catch {
+      setState("recycleBin", null);
+    }
+  }
+
+  /** Load the map from last time, once. */
+  async function hydrateStorage() {
+    if (state.storage.map || state.storage.running) return;
+    try {
+      const map = await lastStorageMap();
+      if (map && !state.storage.running) setState("storage", "map", map);
+    } catch (e) {
+      console.error("loading the storage map failed", e);
+    }
+  }
+
+  async function runStorageMap() {
+    if (state.storage.running) return;
+    setState("stopping", false);
+    setState("storage", { running: true, bytes: 0, files: 0, path: "" });
+    const mounts = state.drives.filter((d) => d.readable).map((d) => d.mount);
+    try {
+      const map = await mapStorage(mounts, (p) =>
+        setState("storage", {
+          bytes: p.bytes,
+          files: p.files,
+          path: p.currentPath,
+        }),
+      );
+      if (map) setState("storage", "map", map);
+    } catch (e) {
+      showProblem("Couldn't measure your drives", e);
+    } finally {
+      setState("storage", "running", false);
+      setState("stopping", false);
+    }
+  }
+
+  function showProblem(title: string, error: unknown) {
+    setState("problem", {
+      title,
+      detail: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  function dismissProblem() {
+    setState("problem", null);
   }
 
   /**
@@ -675,36 +705,46 @@ function createAppStore() {
       folders: [...state.folders],
       deep: state.deepScan,
     };
+    discardScan = false;
     beginScan(request);
     try {
       const report = await scan(request, applyScanEvent);
-      // Only apply the report if we're still scanning. If the user chose
-      // "Cancel & discard" (which sets phase back to "welcome"), we must not
-      // resurrect the results; "Stop & keep" leaves phase as "scanning" so the
-      // partial report still advances to Review. (`state.phase` is a live
-      // reactive read — cast defeats TS's stale control-flow narrowing from
-      // the early-return guard above, since `beginScan` mutated it at runtime.)
-      if ((state.phase as Phase) === "scanning") {
-        setReport(report);
-      }
+      if (discardScan) setPhase("welcome");
+      else setReport(report);
     } catch (e) {
       console.error("scan failed", e);
-      if ((state.phase as Phase) === "scanning") setPhase("welcome");
+      showProblem("The scan stopped because of an error", e);
+      setPhase("welcome");
     }
   }
 
-  /**
-   * Drop the items a cleanup removed from the live report.
-   *
-   * A skipped item stays: it is still on disk, so Results must keep offering
-   * it. Everything else was deleted (or already gone) and must stop counting
-   * toward reclaimable space on Overview.
-   */
-  function pruneReportAfterClean(ids: string[]) {
-    const skipped = new Set(state.progress.skippedItems.map((item) => item.id));
-    const removed = new Set(ids.filter((id) => !skipped.has(id)));
-    if (removed.size === 0) return;
+  let discardScan = false;
 
+  /**
+   * Stop the running scan or cleanup. The screen changes once the backend has
+   * really stopped, so a new scan can't collide with the old one.
+   */
+  async function stop(discard = false) {
+    if (state.stopping) return;
+    discardScan = discard;
+    setState("stopping", true);
+    try {
+      await cancelWork(discard);
+    } catch (e) {
+      setState("stopping", false);
+      showProblem("Couldn't stop", e);
+    }
+  }
+
+  /** Ids the backend confirmed gone in the current cleanup. */
+  const removed = new Set<string>();
+
+  /**
+   * Drop what a cleanup really removed from the results. Skipped items, and
+   * ones never reached because it was stopped, are still on disk and stay.
+   */
+  function pruneReportAfterClean() {
+    if (removed.size === 0) return;
     setState(
       produce((s) => {
         const report = s.report;
@@ -724,7 +764,6 @@ function createAppStore() {
         for (const id of removed) delete s.selected[id];
       }),
     );
-    if (state.report) void saveLastReport(state.report);
   }
 
   /**
@@ -736,58 +775,23 @@ function createAppStore() {
     if (ids.length === 0) return;
     if (state.phase === "cleaning") return;
 
-    // Remember which drives the selection touched before the report is
-    // replaced, so Done can report per-drive before/after values.
-    const affected = new Set<string>();
-    for (const item of allItems()) {
-      if (!ids.includes(item.id)) continue;
-      const mount = mountOfPath(item.path);
-      if (mount) affected.add(mount);
-    }
-
-    beginClean(ids.length);
+    beginClean(ids.length, toRecycleBin);
     try {
-      await deleteItems(ids, toRecycleBin, applyDeleteEvent);
-      pruneReportAfterClean(ids);
-
-      try {
-        const after = await listDrives();
-        setState(
-          produce((s) => {
-            s.drives = after;
-            s.drivesAfter = after;
-          }),
-        );
-        refreshPrimaryDrive();
-        const systemMount = state.drives.find((d) => d.system)?.mount;
-        const primary =
-          systemMount && affected.has(systemMount)
-            ? systemMount
-            : [...affected][0];
-        const drive = after.find((d) => d.mount === primary);
-        if (drive) {
-          setDriveAfter({
-            mount: drive.mount,
-            freeBytes: drive.freeBytes,
-            totalBytes: drive.totalBytes,
-          });
-        }
-      } catch {
-        // Fall back to a single-drive probe; Done still shows the reclaimed
-        // total if even that fails.
-        const before = state.driveBefore;
-        if (before) {
-          try {
-            setDriveAfter(await driveInfo(before.mount));
-          } catch {
-            // Non-fatal.
-          }
-        }
+      setState("drivesBefore", await listDrives().catch(() => state.drives));
+      // Starting the delete clears the stop flag, so an early Stop is kept here.
+      if (!state.stopping) {
+        await deleteItems(ids, toRecycleBin, applyDeleteEvent);
       }
+      const after = await listDrives().catch(() => null);
+      if (after) setState("drives", after);
       setPhase("done");
     } catch (e) {
       console.error("delete failed", e);
+      showProblem("The cleanup stopped because of an error", e);
       setPhase("results");
+    } finally {
+      pruneReportAfterClean();
+      void refreshRecycleBin();
     }
   }
 
@@ -795,44 +799,18 @@ function createAppStore() {
     setState("selected", id, on);
   }
 
-
-
-  function visible(item: CleanupItem): boolean {
-    return (
-      state.driveFilter === null ||
-      mountOfPath(item.path) === state.driveFilter
-    );
-  }
-
-  function toggleCategory(category: Category, on: boolean) {
-    const report = state.report;
-    if (!report) return;
+  /** Tick or untick several items at once. */
+  function toggleItems(items: CleanupItem[], on: boolean) {
     setState(
       produce((s) => {
-        for (const group of report.groups) {
-          if (group.category !== category) continue;
-          for (const item of group.items) {
-            if (!visible(item)) continue;
-            s.selected[item.id] = on;
-          }
-        }
-      }),
-    );
-  }
-
-  function selectByTier(tier: SafetyTier, on: boolean) {
-    setState(
-      produce((s) => {
-        for (const item of allItems()) {
-          if (!visible(item)) continue;
-          if (item.tier === tier) s.selected[item.id] = on;
-        }
+        for (const item of items) s.selected[item.id] = on;
       }),
     );
   }
 
   /** Reset delete counters and enter the cleaning phase. */
-  function beginClean(total: number) {
+  function beginClean(total: number, toBin: boolean) {
+    removed.clear();
     setState(
       produce((s) => {
         s.progress.deleteTotal = total;
@@ -841,6 +819,10 @@ function createAppStore() {
         s.progress.skipped = 0;
         s.progress.skippedItems = [];
         s.reclaimedByDrive = {};
+        s.progress.currentPath = "";
+        s.cleanedToBin = toBin;
+        s.binEmptied = false;
+        s.stopping = false;
         s.phase = "cleaning";
       }),
     );
@@ -853,6 +835,9 @@ function createAppStore() {
         setState("progress", "deleteTotal", event.data.total);
         break;
       case "deleted":
+        removed.add(event.data.id);
+        // Events may still trickle in after the command itself returned.
+        if (state.phase !== "cleaning") pruneReportAfterClean();
         setState(
           produce((s) => {
             s.progress.deleted += 1;
@@ -888,30 +873,19 @@ function createAppStore() {
         // Fold this cleanup into the persisted lifetime totals.
         recordCleanup(event.data.reclaimedBytes);
         void notify(
-          "Cleanup complete",
-          `Reclaimed ${formatBytes(event.data.reclaimedBytes)}${
-            event.data.skipped > 0 ? ` · ${event.data.skipped} skipped` : ""
+          "Cleanup finished",
+          `Removed ${formatBytes(event.data.reclaimedBytes)}${
+            event.data.skipped > 0 ? `, ${event.data.skipped} skipped` : ""
           }.`,
         );
         break;
     }
   }
 
-  /** Return to the welcome screen for a fresh scan. */
+  /** Back to the start screen. The last results stay available. */
   function reset() {
-    setState(
-      produce((s) => {
-        s.phase = "welcome";
-        s.report = null;
-        s.selected = {};
-        s.progress = emptyProgress();
-        s.driveAfter = null;
-        s.drivesAfter = [];
-        s.driveFilter = null;
-        s.foundByDrive = {};
-        s.reclaimedByDrive = {};
-      }),
-    );
+    setPhase("welcome");
+    setState("driveFilter", null);
   }
 
   // -----------------------------------------------------------------------
@@ -928,33 +902,11 @@ function createAppStore() {
    * a notification to reclaimed space.
    */
   function applyAutomationReport(report: ScanReport) {
-    for (const group of report.groups) {
-      group.items.sort((a, b) => b.sizeBytes - a.sizeBytes);
-    }
-    report.groups.sort((a, b) => b.totalBytes - a.totalBytes);
-
-    setState(
-      produce((s) => {
-        s.report = report;
-        // Selection is rebuilt from scratch: the previous report's ids no
-        // longer resolve in the backend, so keeping stale ticks would only
-        // produce "item not found in last scan" skips.
-        s.selected = {};
-        for (const group of report.groups) {
-          for (const item of group.items) {
-            s.selected[item.id] = item.selectedByDefault;
-          }
-        }
-        if (shouldParkAtResults(s.phase, report)) {
-          s.phase = "results";
-        }
-      }),
-    );
-    applyDevThreshold();
+    adoptReport(report);
+    if (shouldParkAtResults(state.phase, report)) setPhase("results");
 
     const itemCount = report.groups.reduce((n, g) => n + g.items.length, 0);
     recordScan(report.totalReclaimableBytes, itemCount);
-    void saveLastReport(report);
   }
 
   function setAutomation(status: AutomationStatus) {
@@ -1013,24 +965,29 @@ function createAppStore() {
    * so the store adopts the response rather than the optimistic patch — that
    * way a clamped value or a refused tier shows up in the UI immediately.
    */
-  async function patchAutomation(patch: Partial<ScheduleConfig>) {
-    const current = state.automation?.config;
-    if (!current) return;
-    try {
-      setAutomation(await setAutomationConfig({ ...current, ...patch }));
-    } catch (e) {
-      console.error("saving automation config failed", e);
-      // Re-read so the UI reflects what the backend actually holds.
-      void hydrateAutomation();
-    }
+  function patchAutomation(patch: Partial<ScheduleConfig>): Promise<void> {
+    // One at a time: each save sends the whole config, so a second click must
+    // build on the first one's result instead of undoing it.
+    saving = saving.then(async () => {
+      const current = state.automation?.config;
+      if (!current) return;
+      try {
+        setAutomation(await setAutomationConfig({ ...current, ...patch }));
+      } catch (e) {
+        showProblem("That setting wasn't saved", e);
+        await hydrateAutomation();
+      }
+    });
+    return saving;
   }
+  let saving: Promise<void> = Promise.resolve();
 
   /** Kick off an automation run immediately. */
   async function triggerAutomationRun() {
     try {
       await runAutomationNow();
     } catch (e) {
-      console.error("run automation failed", e);
+      showProblem("Couldn't start the cleanup", e);
     }
   }
 
@@ -1039,7 +996,7 @@ function createAppStore() {
     try {
       await stopAutomation();
     } catch (e) {
-      console.error("stop automation failed", e);
+      showProblem("Couldn't stop the cleanup", e);
     }
   }
 
@@ -1050,30 +1007,29 @@ function createAppStore() {
     applyScanEvent,
     setReport,
     runScan,
+    stop,
     hydrateLastReport,
+    refreshRecycleBin,
+    binWasEmptied,
+    hydrateStorage,
+    runStorageMap,
+    showProblem,
+    dismissProblem,
     // clean lifecycle
     beginClean,
     applyDeleteEvent,
     runClean,
     // selection
     toggleItem,
-    toggleCategory,
-    selectByTier,
-    toggleProject,
+    toggleItems,
     setDevInactiveDays,
-    // roots / tools / drive
-    setRoots,
-    addRoot,
-    removeRoot,
+    // drives
     hydrateDrives,
     setDriveSelected,
     setAllDrives,
     addFolder,
     removeFolder,
     setDriveFilter,
-    setTools,
-    setDriveBefore,
-    setDriveAfter,
     // navigation + stats
     setView,
     setStats,

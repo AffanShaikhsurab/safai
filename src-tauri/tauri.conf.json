@@ -1,6 +1,6 @@
 {
   "productName": "Safai",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "identifier": "com.safai.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -13,7 +13,9 @@
       {
         "title": "Safai",
         "width": 1100,
-        "height": 720,
+        "height": 760,
+        "minWidth": 760,
+        "minHeight": 560,
         "resizable": true,
         "theme": "Dark",
         "visible": false

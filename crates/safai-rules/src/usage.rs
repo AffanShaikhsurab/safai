@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use safai_core::usage::{walk_usage, UsageEntry};
 use serde::Serialize;
@@ -98,6 +99,19 @@ pub struct UsageReport {
     /// Folders that need administrator rights to read.
     pub unreadable_folders: u64,
 }
+
+/// How far a running map has got.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageProgress {
+    pub bytes: u64,
+    pub files: u64,
+    /// A folder being read right now.
+    pub current_path: String,
+}
+
+/// Least time between two progress reports.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 
 #[derive(Clone)]
 struct State {
@@ -232,18 +246,81 @@ fn category_of(state: &State, path: &Path, name: &str) -> Option<UsageKind> {
     None
 }
 
-/// Account for every byte under `root`.
-pub fn map_usage(root: &Path, cancel: &AtomicBool) -> UsageReport {
-    type Totals = HashMap<(UsageKind, Arc<str>), u64>;
-    let totals: Mutex<Totals> = Mutex::default();
-
-    let initial = State {
+/// The state a walk of the whole drive would have on reaching `root`, so that
+/// mapping `C:\Users\me\Pictures` calls it the same thing as mapping `C:\`.
+fn state_at(root: &Path) -> State {
+    let bucket: Arc<str> = display_path(root).into();
+    let mut state = State {
         kind: UsageKind::Other,
-        bucket: display_path(root).into(),
+        bucket,
         depth: 0,
         in_repo: false,
     };
+    let mut above: Vec<&Path> = root.ancestors().collect();
+    above.reverse();
+    for dir in above.into_iter().skip(1) {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        if let Some(kind) = category_of(&state, dir, &name) {
+            state.kind = kind;
+        }
+        // Names such as `Windows` only mean something directly on a drive.
+        state.depth = 1;
+        if dir != root && !state.in_repo && state.kind.is_open() && dir.join(".git").exists() {
+            state.in_repo = true;
+            state.kind = if dir.join(".git").is_dir() {
+                UsageKind::Projects
+            } else {
+                UsageKind::Worktrees
+            };
+        }
+    }
+    state
+}
+
+/// Account for every byte under `root`.
+pub fn map_usage(root: &Path, cancel: &AtomicBool) -> UsageReport {
+    map_usage_with_progress(root, cancel, &|_| {})
+}
+
+/// [`map_usage`], reporting progress a few times a second. `on_progress` is
+/// called from worker threads, one at a time.
+///
+/// Once `cancel` is set the walk stops within moments and the report holds
+/// what was counted so far.
+pub fn map_usage_with_progress(
+    root: &Path,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(UsageProgress) + Sync),
+) -> UsageReport {
+    // The listing uses `\\?\` paths, which cannot be relative.
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    map_from(&root, state_at(&root), cancel, on_progress)
+}
+
+fn map_from(
+    root: &Path,
+    initial: State,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(UsageProgress) + Sync),
+) -> UsageReport {
+    type Totals = HashMap<(UsageKind, Arc<str>), u64>;
+    let totals: Mutex<Totals> = Mutex::default();
+    let (bytes_seen, files_seen) = (AtomicU64::new(0), AtomicU64::new(0));
+    let last_report = Mutex::new(Instant::now());
+
     let visit = |mut state: State, dir: &Path, entries: &[UsageEntry]| {
+        let files = entries.iter().filter(|e| !e.is_dir).count() as u64;
+        files_seen.fetch_add(files, Ordering::Relaxed);
+        if let Ok(mut last) = last_report.try_lock() {
+            if last.elapsed() >= PROGRESS_INTERVAL {
+                *last = Instant::now();
+                on_progress(UsageProgress {
+                    bytes: bytes_seen.load(Ordering::Relaxed),
+                    files: files_seen.load(Ordering::Relaxed),
+                    current_path: display_path(dir),
+                });
+            }
+        }
         if !state.in_repo && state.kind.is_open() {
             if let Some(git) = entries.iter().find(|e| e.name == ".git") {
                 state.in_repo = true;
@@ -274,6 +351,7 @@ pub fn map_usage(root: &Path, cancel: &AtomicBool) -> UsageReport {
         next
     };
     let add = |state: &State, _: &Path, bytes: u64| {
+        bytes_seen.fetch_add(bytes, Ordering::Relaxed);
         *totals
             .lock()
             .unwrap()
@@ -337,7 +415,14 @@ mod tests {
         put(r, "Users/me/AppData/Local/Temp/t");
         put(r, "ProgramData/Apple/AMPDevicesAgent/i.dmg");
 
-        let report = map_usage(r, &AtomicBool::new(false));
+        // As if the test folder were a drive: it really sits inside `Temp`.
+        let drive = State {
+            kind: UsageKind::Other,
+            bucket: display_path(r).into(),
+            depth: 0,
+            in_repo: false,
+        };
+        let report = map_from(r, drive, &AtomicBool::new(false), &|_| {});
         let kinds: Vec<UsageKind> = report.groups.iter().map(|g| g.kind).collect();
         for want in [
             UsageKind::GitData,
@@ -359,5 +444,26 @@ mod tests {
             .unwrap();
         assert_eq!(worktrees.folders.len(), 2);
         assert_eq!(report.counted_bytes, 10 * 16 * 1024);
+    }
+
+    #[test]
+    fn a_folder_mapped_directly_keeps_its_category() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("app");
+        put(&repo, ".git/HEAD");
+        put(&repo, "src/a.rs");
+        let kind = |p: &str| state_at(Path::new(p)).kind;
+        #[cfg(windows)]
+        {
+            assert_eq!(kind(r"C:\Users\me\Pictures\2026"), UsageKind::Media);
+            assert_eq!(kind(r"C:\Windows\System32"), UsageKind::Windows);
+            assert_eq!(kind(r"D:\x\node_modules"), UsageKind::Dependencies);
+            assert_eq!(kind(r"D:\backup\Windows"), UsageKind::Other);
+        }
+        assert_eq!(kind("/"), UsageKind::Other);
+
+        // A cancelled map stops and still returns a report.
+        let report = map_usage(&repo, &AtomicBool::new(true));
+        assert_eq!(report.counted_bytes, 0);
     }
 }

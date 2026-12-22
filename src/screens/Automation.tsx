@@ -1,4 +1,9 @@
-import { type Component, For, Show, createMemo } from "solid-js";
+import {
+  createMemo,
+  For,
+  Show,
+  type Component,
+} from "solid-js";
 import { appStore } from "../state/store";
 import { formatBytes } from "../lib/format";
 import { INACTIVE_DAY_CHOICES } from "../lib/devprojects";
@@ -9,949 +14,461 @@ import {
   nextRuleAllowList,
 } from "../lib/automation";
 import type {
+  AutomationStatus,
   Cadence,
   Category,
-  RuleInfo,
-  SafetyTier,
+  RunRecord,
   TriggerKind,
 } from "../lib/types";
+import {
+  Choice,
+  Disclosure,
+  PageHead,
+  radioKeys,
+  Row,
+  Segmented,
+  Toggle,
+} from "../components/ui";
 
-// ---------------------------------------------------------------------------
-// Static option tables
-// ---------------------------------------------------------------------------
-
-const CADENCES: { id: Cadence; label: string }[] = [
-  { id: "daily", label: "Daily" },
-  { id: "everyThreeDays", label: "Every 3 days" },
-  { id: "weekly", label: "Weekly" },
-  { id: "manual", label: "Off" },
+const CADENCES: { value: Cadence; label: string }[] = [
+  { value: "daily", label: "Daily" },
+  { value: "everyThreeDays", label: "Every 3 days" },
+  { value: "weekly", label: "Weekly" },
+  { value: "manual", label: "Off" },
 ];
 
-/** Categories autopilot may be pointed at, in ascending order of risk. */
-const AUTO_CATEGORIES: { id: Category; label: string; detail: string }[] = [
+const CATEGORIES: { id: Category; label: string; hint: string }[] = [
   {
     id: "packageCache",
-    label: "Package caches",
-    detail: "npm, pip, cargo, gradle… refill on the next install.",
+    label: "Package downloads",
+    hint: "From npm, pip, cargo and others. Downloaded again when needed.",
   },
   {
     id: "temp",
     label: "Temporary files",
-    detail: "Windows and app scratch space.",
+    hint: "Scratch files from Windows and apps.",
   },
   {
     id: "browser",
-    label: "Browser binaries",
-    detail: "Playwright downloads, re-fetched on demand.",
+    label: "Test browsers",
+    hint: "Downloaded again when a test needs them.",
   },
-  // Build artifacts (node_modules, target, …) have their own inactivity-based
-  // control below rather than a blanket category switch.
   {
     id: "editorStorage",
-    label: "Editor storage",
-    detail: "Workspace state caches. Loses some editor history.",
+    label: "App and editor data",
+    hint: "You may lose some recent editor history.",
   },
 ];
 
-const TIER_LABELS: Record<SafetyTier, string> = {
-  safe: "Safe",
-  review: "Review",
-  caution: "Caution",
-};
-
-const TRIGGER_LABELS: Record<TriggerKind, string> = {
+const TRIGGERS: Record<TriggerKind, string> = {
   cadence: "Scheduled",
-  threshold: "Disk full",
-  manual: "Manual",
+  threshold: "Drive was filling up",
+  manual: "Started by you",
 };
 
 const GIB = 1024 ** 3;
-const CAP_CHOICES = [5, 20, 50, 100];
 
-// ---------------------------------------------------------------------------
-// Formatting helpers
-// ---------------------------------------------------------------------------
-
-function formatClock(unixSecs: number | null): string {
-  if (!unixSecs) return "";
-  return new Date(unixSecs * 1000).toLocaleString(undefined, {
-    weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+function runSummary(run: RunRecord): string {
+  const parts =
+    run.cleanedItems > 0
+      ? [`Removed ${formatBytes(run.reclaimedBytes)}`]
+      : [`Found ${formatBytes(run.reclaimableBytes)}`];
+  if (run.skippedItems > 0) parts.push(`${run.skippedItems} skipped`);
+  if (run.error) parts.push(run.error);
+  return parts.join(", ");
 }
 
-/**
- * Automation — the proactive side of Safai.
- *
- * Two independent triggers (a cadence and a disk-usage threshold), a set of
- * conditions that defer a run rather than cancel it, and an explicit choice
- * between "tell me" and "just handle it". Every control writes straight through
- * to the Rust scheduler, which sanitizes the value and echoes back the result —
- * so what's rendered here is always what the backend actually holds.
- */
-const Automation: Component = () => {
-  const status = () => appStore.state.automation;
-  const cfg = () => appStore.state.automation?.config;
+const Automation: Component = () => (
+  <div class="page">
+    <Show
+      when={appStore.state.automation}
+      fallback={<PageHead title="Automation" lede="Loading…" />}
+    >
+      {(status) => <Controls status={status()} />}
+    </Show>
+  </div>
+);
+
+const Controls: Component<{ status: AutomationStatus }> = (props) => {
+  const st = () => props.status;
+  const cfg = () => props.status.config;
   const patch = appStore.patchAutomation;
 
-  /** Per-drive usage, falling back for an older backend payload. */
-  const disks = () => {
-    const s = status();
-    if (!s) return [];
-    if (s.disks && s.disks.length > 0) return s.disks;
-    if (!s.disk) return [];
-    return [
-      {
-        mount: s.disk.mount,
-        freeBytes: s.disk.freeBytes,
-        totalBytes: s.disk.totalBytes,
-        usedPercent: s.diskUsedPercent,
-      },
-    ];
+  const eligible = createMemo(() => eligibleRules(appStore.state.rules, cfg()));
+
+  const headline = () => {
+    if (st().running) {
+      return st().phase === "cleaning"
+        ? `Cleaning up. ${formatBytes(st().progress.reclaimedBytes)} removed so far.`
+        : `Scanning. ${formatBytes(st().progress.foundBytes)} found so far.`;
+    }
+    if (!cfg().enabled) return "Off. Safai only works when you open it.";
+    if (st().deferredReason) return `Waiting: ${st().deferredReason}`;
+    if (st().nextDueAt) return `On. Next check ${formatRelative(st().nextDueAt)}.`;
+    return cfg().thresholdEnabled
+      ? "On. Watching for a drive filling up."
+      : "On, but nothing is set to start it.";
   };
 
-  /** Rules the current tier + category choice would let autopilot touch. */
-  const eligible = createMemo<RuleInfo[]>(() => {
-    const c = cfg();
-    return c ? eligibleRules(appStore.state.rules, c) : [];
-  });
-
-  const toggleCategory = (id: Category, on: boolean) => {
-    const c = cfg();
-    if (!c) return;
-    const next = on
-      ? [...new Set([...c.autoCleanCategories, id])]
-      : c.autoCleanCategories.filter((x) => x !== id);
-    void patch({ autoCleanCategories: next });
-  };
-
-  const toggleTier = (tier: SafetyTier, on: boolean) => {
-    const c = cfg();
-    if (!c) return;
-    const next = on
-      ? [...new Set([...c.autoCleanTiers, tier])]
-      : c.autoCleanTiers.filter((x) => x !== tier);
-    void patch({ autoCleanTiers: next });
-  };
-
-  const toggleRule = (id: string, on: boolean) => {
-    const c = cfg();
-    if (!c) return;
+  const setCategory = (id: Category, on: boolean) =>
     void patch({
-      autoCleanRuleIds: nextRuleAllowList(
-        c.autoCleanRuleIds,
-        eligible().map((r) => r.id),
-        id,
-        on,
-      ),
+      autoCleanCategories: on
+        ? [...new Set([...cfg().autoCleanCategories, id])]
+        : cfg().autoCleanCategories.filter((x) => x !== id),
     });
-  };
-
-  const ruleEnabled = (id: string) =>
-    isRuleAllowed(cfg()?.autoCleanRuleIds ?? [], id);
 
   return (
-    <div class="set-wrap animate-rise">
-      <div>
-        <div class="set-title">Automation</div>
-        <div class="set-sub">
-          Let Safai watch your disk and reclaim space on its own.
-        </div>
-      </div>
+    <>
+      <PageHead
+        title="Automation"
+        lede="Let Safai keep your drives tidy in the background."
+      />
 
-      <Show
-        when={status() && cfg()}
-        fallback={<div class="card set-card">Loading automation…</div>}
-      >
-        {/* ---------------------------------------------------------------
-            Live status
-            --------------------------------------------------------------- */}
-        <div class="card set-card">
-          <div class="h">Status</div>
-
-          <div class="auto-status">
-            <span
-              class="auto-dot"
-              data-state={
-                status()!.running
-                  ? "running"
-                  : cfg()!.enabled
-                    ? "armed"
-                    : "off"
-              }
-              aria-hidden="true"
-            />
-            <div class="auto-status-text">
-              <div class="rl">
-                <Show when={status()!.running} fallback={
-                  cfg()!.enabled ? "Armed" : "Automation is off"
-                }>
-                  {status()!.phase === "cleaning"
-                    ? "Freeing up space…"
-                    : "Scanning…"}
-                </Show>
-              </div>
-              <div class="rd">
-                <Show
-                  when={status()!.running}
-                  fallback={
-                    <Show
-                      when={status()!.deferredReason}
-                      fallback={
-                        cfg()!.enabled
-                          ? `${status()!.cadenceLabel} · next run ${formatRelative(status()!.nextDueAt)}`
-                          : "Nothing runs until you switch it on."
-                      }
-                    >
-                      {status()!.deferredReason}
-                    </Show>
-                  }
-                >
-                  {status()!.phase === "cleaning"
-                    ? `${status()!.progress.deleted} removed · ${formatBytes(status()!.progress.reclaimedBytes)} freed`
-                    : `${status()!.progress.itemCount} found · ${formatBytes(status()!.progress.foundBytes)}`}
-                </Show>
-              </div>
-            </div>
-
-            <div class="set-actions">
-              <Show
-                when={status()!.running}
-                fallback={
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    onClick={() => void appStore.triggerAutomationRun()}
-                  >
-                    Run now
-                  </button>
-                }
+      <section class="card">
+        <Row label="Keep my drives tidy" hint={headline()}>
+          <Show
+            when={st().running}
+            fallback={
+              <button
+                type="button"
+                class="btn small"
+                onClick={() => void appStore.triggerAutomationRun()}
               >
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  onClick={() => void appStore.haltAutomationRun()}
-                >
-                  Stop
-                </button>
-              </Show>
-              <span
-                class="switch"
-                data-on={cfg()!.enabled ? "true" : "false"}
-                role="switch"
-                aria-checked={cfg()!.enabled}
-                aria-label="Enable automation"
-              >
-                <input
-                  type="checkbox"
-                  class="sr-check"
-                  checked={cfg()!.enabled}
-                  onChange={(e) =>
-                    void patch({ enabled: e.currentTarget.checked })
-                  }
-                />
-              </span>
-            </div>
-          </div>
-
-          <Show when={status()!.running && status()!.progress.currentPath}>
-            <div class="auto-path" title={status()!.progress.currentPath}>
-              {status()!.progress.currentPath}
-            </div>
+                Run now
+              </button>
+            }
+          >
+            <button
+              type="button"
+              class="btn small"
+              onClick={() => void appStore.haltAutomationRun()}
+            >
+              Stop
+            </button>
           </Show>
+          <Toggle
+            label="Keep my drives tidy"
+            on={cfg().enabled}
+            onChange={(enabled) => void patch({ enabled })}
+          />
+        </Row>
+      </section>
 
-          <Show when={status()!.disk}>
-            <div class="auto-meter">
-              <div class="auto-meter-head">
-                <span>
-                  {status()!.disk!.mount} · {formatBytes(status()!.disk!.freeBytes)} free
-                </span>
-                <span>{(status()!.diskUsedPercent ?? 0).toFixed(0)}% used</span>
-              </div>
-              <div class="auto-meter-track">
-                <div
-                  class="auto-meter-fill"
-                  data-over={
-                    (status()!.diskUsedPercent ?? 0) >= cfg()!.thresholdPercent
-                      ? "true"
-                      : "false"
-                  }
-                  style={{ width: `${Math.min(status()!.diskUsedPercent ?? 0, 100)}%` }}
-                />
-                <Show when={cfg()!.thresholdEnabled}>
-                  <span
-                    class="auto-meter-mark"
-                    style={{ left: `${cfg()!.thresholdPercent}%` }}
-                    title={`Trigger at ${cfg()!.thresholdPercent}% full`}
+      <section>
+        <h2>When it finds something</h2>
+        <div class="choices" role="radiogroup" onKeyDown={radioKeys} aria-label="When it finds something">
+          <Choice
+            on={!cfg().autoClean}
+            title="Tell me"
+            onPick={() => void patch({ autoClean: false })}
+          >
+            You get a notification and decide. Nothing is deleted.
+          </Choice>
+          <Choice
+            on={cfg().autoClean}
+            title="Clean up for me"
+            onPick={() => void patch({ autoClean: true })}
+          >
+            Removes only the kinds of files you allow below.
+          </Choice>
+        </div>
+      </section>
+
+      <Show when={cfg().autoClean}>
+        <section>
+          <h2>What it may remove</h2>
+          <p class="hint">
+            Items marked "Be careful" are never removed automatically.
+          </p>
+          <div class="card">
+            <For each={CATEGORIES}>
+              {(cat) => (
+                <Row label={cat.label} hint={cat.hint}>
+                  <Toggle
+                    label={cat.label}
+                    on={cfg().autoCleanCategories.includes(cat.id)}
+                    onChange={(on) => setCategory(cat.id, on)}
                   />
-                </Show>
-              </div>
-            </div>
-          </Show>
-
-          <Show when={disks().length > 1}>
-            <div class="auto-drive-list">
-              <For each={disks()}>
-                {(disk) => (
-                  <div class="auto-drive-row">
-                    <span class="mnt">{disk.mount}</span>
-                    <span class="auto-meter-track">
-                      <span
-                        class="auto-meter-fill"
-                        data-over={
-                          (disk.usedPercent ?? 0) >= cfg()!.thresholdPercent
-                            ? "true"
-                            : "false"
-                        }
-                        style={{
-                          width: `${Math.min(disk.usedPercent ?? 0, 100)}%`,
-                        }}
-                      />
-                    </span>
-                    <span class="pc">
-                      {Math.round(disk.usedPercent ?? 0)}% ·{" "}
-                      {formatBytes(disk.freeBytes)} free
-                    </span>
-                  </div>
-                )}
-              </For>
-            </div>
-          </Show>
-        </div>
-
-        {/* ---------------------------------------------------------------
-            When to run
-            --------------------------------------------------------------- */}
-        <div class="card set-card">
-          <div class="h">When to run</div>
-
-          <div class="set-row">
-            <div>
-              <div class="rl">On a schedule</div>
-              <div class="rd">
-                Counted from the last run, so a machine that was asleep catches
-                up instead of skipping.
-              </div>
-            </div>
-            <div class="segmented" role="group" aria-label="Cadence">
-              <For each={CADENCES}>
-                {(opt) => (
-                  <button
-                    type="button"
-                    data-on={cfg()!.cadence === opt.id ? "true" : "false"}
-                    onClick={() => void patch({ cadence: opt.id })}
+                </Row>
+              )}
+            </For>
+            <Row
+              label="Unused projects' packages and builds"
+              hint="Like node_modules and target. Your code stays."
+            >
+              <Show when={cfg().devCleanEnabled}>
+                <select
+                  aria-label="Unused for"
+                  value={String(cfg().devInactiveDays)}
+                  onChange={(e) =>
+                    void patch({ devInactiveDays: Number(e.currentTarget.value) })
+                  }
+                >
+                  <For
+                    each={[
+                      ...new Set([...INACTIVE_DAY_CHOICES, cfg().devInactiveDays]),
+                    ].sort((a, b) => a - b)}
                   >
-                    {opt.label}
-                  </button>
-                )}
-              </For>
-            </div>
+                    {(d) => (
+                      <option value={String(d)} selected={d === cfg().devInactiveDays}>
+                        after {d} days
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </Show>
+              <Toggle
+                label="Unused projects' packages and builds"
+                on={cfg().devCleanEnabled}
+                onChange={(devCleanEnabled) => void patch({ devCleanEnabled })}
+              />
+            </Row>
+            <Row
+              label="Finished repo copies"
+              hint="Git worktrees and clones agents left behind: merged or pushed, and unused for 3 days."
+            >
+              <Toggle
+                label="Finished repo copies"
+                on={cfg().worktreeCleanEnabled}
+                onChange={(worktreeCleanEnabled) =>
+                  void patch({ worktreeCleanEnabled })
+                }
+              />
+            </Row>
+            <Row label="Where files go">
+              <Segmented
+                label="Where files go"
+                options={[
+                  { value: true, label: "Recycle Bin" },
+                  { value: false, label: "Delete permanently" },
+                ]}
+                value={cfg().toRecycleBin}
+                onChange={(toRecycleBin) => void patch({ toRecycleBin })}
+              />
+            </Row>
           </div>
+        </section>
+      </Show>
 
-          <Show when={cfg()!.cadence !== "manual"}>
-            <div class="set-row">
-              <div>
-                <div class="rl">Preferred time</div>
-                <div class="rd">Local time. Late hours keep it out of your way.</div>
-              </div>
+      <section>
+        <h2>When it checks</h2>
+        <div class="card">
+          <Row label="On a schedule">
+            <Show when={cfg().cadence !== "manual"}>
               <select
-                class="auto-select"
-                aria-label="Preferred hour"
-                value={String(cfg()!.preferredHour)}
+                aria-label="Time of day"
                 onChange={(e) =>
                   void patch({ preferredHour: Number(e.currentTarget.value) })
                 }
               >
                 <For each={Array.from({ length: 24 }, (_, h) => h)}>
                   {(h) => (
-                    <option value={String(h)}>
+                    <option value={String(h)} selected={h === cfg().preferredHour}>
                       {String(h).padStart(2, "0")}:00
                     </option>
                   )}
                 </For>
               </select>
-            </div>
-          </Show>
-
-          <div class="set-row">
-            <div>
-              <div class="rl">When the drive fills up</div>
-              <div class="rd">
-                Checked every minute. Runs at most once every 6 hours so a
-                stubbornly full drive isn't re-scanned on a loop.
-              </div>
-            </div>
-            <span
-              class="switch"
-              data-on={cfg()!.thresholdEnabled ? "true" : "false"}
-              role="switch"
-              aria-checked={cfg()!.thresholdEnabled}
-              aria-label="Run when the drive fills up"
-            >
-              <input
-                type="checkbox"
-                class="sr-check"
-                checked={cfg()!.thresholdEnabled}
-                onChange={(e) =>
-                  void patch({ thresholdEnabled: e.currentTarget.checked })
-                }
-              />
-            </span>
-          </div>
-
-          <Show when={cfg()!.thresholdEnabled}>
-            <div class="set-row">
-              <div>
-                <div class="rl">Trigger at</div>
-                <div class="rd">
-                  {cfg()!.thresholdPercent}% full
-                  <Show when={status()!.diskUsedPercent !== null}>
-                    {" "}
-                    · currently {(status()!.diskUsedPercent ?? 0).toFixed(0)}%
-                  </Show>
-                </div>
-              </div>
+            </Show>
+            <Segmented
+              label="Schedule"
+              options={CADENCES}
+              value={cfg().cadence}
+              onChange={(cadence) => void patch({ cadence })}
+            />
+          </Row>
+          <Row
+            label="When a drive is filling up"
+            hint={
+              cfg().thresholdEnabled
+                ? `Starts at ${cfg().thresholdPercent}% full.${
+                    st().diskUsedPercent !== null
+                      ? ` Your fullest drive is at ${Math.round(st().diskUsedPercent!)}%.`
+                      : ""
+                  }`
+                : undefined
+            }
+          >
+            <Show when={cfg().thresholdEnabled}>
               <input
                 type="range"
-                class="auto-range"
                 min="50"
                 max="99"
-                step="1"
-                aria-label="Disk usage trigger percentage"
-                value={cfg()!.thresholdPercent}
-                onInput={(e) =>
+                aria-label="Start when this full, in percent"
+                value={cfg().thresholdPercent}
+                onChange={(e) =>
                   void patch({ thresholdPercent: Number(e.currentTarget.value) })
                 }
               />
-            </div>
-
-            <div class="set-row">
-              <div>
-                <div class="rl">Watch</div>
-                <div class="rd">
-                  One drive, or all of them. With "All drives" the worst volume
-                  decides.
-                </div>
-              </div>
-              <select
-                class="auto-select"
-                aria-label="Drives to watch"
-                value={cfg()!.thresholdPath}
-                onChange={(e) =>
-                  void patch({ thresholdPath: e.currentTarget.value })
-                }
-              >
-                <option value="">All drives</option>
-                <For each={appStore.state.drives}>
-                  {(drive) => (
-                    <option value={drive.root}>
-                      {drive.mount} {drive.label}
-                    </option>
-                  )}
-                </For>
-              </select>
-            </div>
-          </Show>
+            </Show>
+            <Toggle
+              label="When a drive is filling up"
+              on={cfg().thresholdEnabled}
+              onChange={(thresholdEnabled) => void patch({ thresholdEnabled })}
+            />
+          </Row>
         </div>
+      </section>
 
-        {/* ---------------------------------------------------------------
-            Conditions
-            --------------------------------------------------------------- */}
-        <div class="card set-card">
-          <div class="h">Conditions</div>
-          <div class="auto-note">
-            Scheduled runs wait for these. They're held for at most 12 hours —
-            after that the run happens anyway, so "only when idle" can't mean
-            "never". A disk-full trigger ignores the idle wait.
-          </div>
-
-          <div class="set-row">
-            <div>
-              <div class="rl">Only when I'm away</div>
-              <div class="rd">
-                Idle for {cfg()!.idleMinutes} minutes
-                {" · "}
-                currently {Math.floor(status()!.idleSecs / 60)}m idle
-              </div>
-            </div>
-            <div class="set-actions">
-              <Show when={cfg()!.runOnlyWhenIdle}>
-                <select
-                  class="auto-select"
-                  aria-label="Idle minutes"
-                  value={String(cfg()!.idleMinutes)}
-                  onChange={(e) =>
-                    void patch({ idleMinutes: Number(e.currentTarget.value) })
-                  }
-                >
-                  <For each={[2, 5, 10, 15, 30, 60]}>
-                    {(m) => <option value={String(m)}>{m} min</option>}
-                  </For>
-                </select>
-              </Show>
-              <span
-                class="switch"
-                data-on={cfg()!.runOnlyWhenIdle ? "true" : "false"}
-                role="switch"
-                aria-checked={cfg()!.runOnlyWhenIdle}
-                aria-label="Only run when idle"
-              >
-                <input
-                  type="checkbox"
-                  class="sr-check"
-                  checked={cfg()!.runOnlyWhenIdle}
-                  onChange={(e) =>
-                    void patch({ runOnlyWhenIdle: e.currentTarget.checked })
-                  }
-                />
-              </span>
-            </div>
-          </div>
-
-          <div class="set-row">
-            <div>
-              <div class="rl">Not on battery</div>
-              <div class="rd">
-                {status()!.onBattery ? "On battery right now." : "On power right now."}
-                {" "}Overridden if the drive is nearly full.
-              </div>
-            </div>
-            <span
-              class="switch"
-              data-on={cfg()!.skipOnBattery ? "true" : "false"}
-              role="switch"
-              aria-checked={cfg()!.skipOnBattery}
-              aria-label="Skip when on battery"
+      <Disclosure
+        title="More options"
+        hint="Idle and battery rules, startup, limits, individual rules"
+      >
+        <Show when={cfg().thresholdEnabled}>
+          <Row label="Drive to watch">
+            <select
+              aria-label="Drive to watch"
+              onChange={(e) => void patch({ thresholdPath: e.currentTarget.value })}
             >
-              <input
-                type="checkbox"
-                class="sr-check"
-                checked={cfg()!.skipOnBattery}
-                onChange={(e) =>
-                  void patch({ skipOnBattery: e.currentTarget.checked })
-                }
-              />
-            </span>
-          </div>
-        </div>
-
-        {/* ---------------------------------------------------------------
-            What it may do
-            --------------------------------------------------------------- */}
-        <div class="card set-card">
-          <div class="h">What it may do</div>
-
-          <div class="auto-modes">
-            <button
-              type="button"
-              class="theme-opt"
-              data-sel={!cfg()!.autoClean ? "true" : "false"}
-              aria-pressed={!cfg()!.autoClean}
-              onClick={() => void patch({ autoClean: false })}
-            >
-              <div>
-                <div class="n">Scan and tell me</div>
-                <div class="d">
-                  Finds space and notifies you. Nothing is deleted until you say
-                  so.
-                </div>
-              </div>
-            </button>
-            <button
-              type="button"
-              class="theme-opt"
-              data-sel={cfg()!.autoClean ? "true" : "false"}
-              aria-pressed={cfg()!.autoClean}
-              onClick={() => void patch({ autoClean: true })}
-            >
-              <div>
-                <div class="n">Autopilot</div>
-                <div class="d">
-                  Also removes what you pre-approve below, and tells you what it
-                  freed.
-                </div>
-              </div>
-            </button>
-          </div>
-
-          <Show when={cfg()!.autoClean}>
-            <div class="auto-note warn">
-              Autopilot never touches <strong>Caution</strong> items — your
-              downloaded models, editor history and anything that doesn't
-              regenerate on its own. That limit is enforced in the backend, not
-              here.
-            </div>
-
-            <div class="set-row">
-              <div>
-                <div class="rl">Safety tiers</div>
-                <div class="rd">
-                  Safe regenerates on its own. Review usually does, but costs you
-                  a rebuild.
-                </div>
-              </div>
-              <div class="chips">
-                <For each={["safe", "review"] as SafetyTier[]}>
-                  {(tier) => (
-                    <button
-                      type="button"
-                      class="chip"
-                      data-on={cfg()!.autoCleanTiers.includes(tier) ? "true" : "false"}
-                      aria-pressed={cfg()!.autoCleanTiers.includes(tier)}
-                      onClick={() =>
-                        toggleTier(tier, !cfg()!.autoCleanTiers.includes(tier))
-                      }
-                    >
-                      <span
-                        class="dot"
-                        style={{
-                          background:
-                            tier === "safe" ? "var(--mint-strong)" : "var(--amber)",
-                        }}
-                        aria-hidden="true"
-                      />
-                      {TIER_LABELS[tier]}
-                    </button>
-                  )}
-                </For>
-              </div>
-            </div>
-
-            <For each={AUTO_CATEGORIES}>
-              {(cat) => (
-                <div class="set-row">
-                  <div>
-                    <div class="rl">{cat.label}</div>
-                    <div class="rd">{cat.detail}</div>
-                  </div>
-                  <span
-                    class="switch"
-                    data-on={
-                      cfg()!.autoCleanCategories.includes(cat.id) ? "true" : "false"
-                    }
-                    role="switch"
-                    aria-checked={cfg()!.autoCleanCategories.includes(cat.id)}
-                    aria-label={`Autopilot may clean ${cat.label}`}
+              <option value="" selected={cfg().thresholdPath === ""}>
+                All drives
+              </option>
+              <For each={appStore.state.drives}>
+                {(drive) => (
+                  <option
+                    value={drive.root}
+                    selected={cfg().thresholdPath === drive.root}
                   >
-                    <input
-                      type="checkbox"
-                      class="sr-check"
-                      checked={cfg()!.autoCleanCategories.includes(cat.id)}
-                      onChange={(e) =>
-                        toggleCategory(cat.id, e.currentTarget.checked)
-                      }
-                    />
-                  </span>
-                </div>
-              )}
-            </For>
-
-            <div class="set-row">
-              <div>
-                <div class="rl">Inactive dev projects</div>
-                <div class="rd">
-                  Removes node_modules, Rust target, Gradle/Flutter build
-                  folders, Pods, virtualenvs and similar from projects you
-                  haven't touched in a while — on every drive. One install or
-                  build brings them back.
-                </div>
-              </div>
-              <span
-                class="switch"
-                data-on={cfg()!.devCleanEnabled ? "true" : "false"}
-                role="switch"
-                aria-checked={cfg()!.devCleanEnabled}
-                aria-label="Autopilot may clean inactive dev projects"
+                    {drive.mount} {drive.label}
+                  </option>
+                )}
+              </For>
+            </select>
+          </Row>
+        </Show>
+        <Row
+          label="Wait until I'm away"
+          hint="Held for up to 12 hours, then it runs anyway. A drive filling up doesn't wait."
+        >
+          <Show when={cfg().runOnlyWhenIdle}>
+            <select
+              aria-label="Minutes away"
+              onChange={(e) =>
+                void patch({ idleMinutes: Number(e.currentTarget.value) })
+              }
+            >
+              <For
+                each={[...new Set([2, 5, 10, 15, 30, 60, cfg().idleMinutes])].sort(
+                  (a, b) => a - b,
+                )}
               >
-                <input
-                  type="checkbox"
-                  class="sr-check"
-                  checked={cfg()!.devCleanEnabled}
-                  onChange={(e) =>
-                    void patch({ devCleanEnabled: e.currentTarget.checked })
-                  }
-                />
-              </span>
-            </div>
-
-            <Show when={cfg()!.devCleanEnabled}>
-              <div class="set-row">
-                <div>
-                  <div class="rl">Counts as inactive after</div>
-                  <div class="rd">
-                    Days since the last change to the project's files or git
-                    history. Projects whose activity can't be read are left
-                    alone.
-                  </div>
-                </div>
-                <div class="segmented" role="group" aria-label="Inactive after">
-                  <For each={INACTIVE_DAY_CHOICES}>
-                    {(days) => (
-                      <button
-                        type="button"
-                        data-on={cfg()!.devInactiveDays === days ? "true" : "false"}
-                        onClick={() => void patch({ devInactiveDays: days })}
-                      >
-                        {days} days
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </div>
-            </Show>
-
-            <div class="set-row">
-              <div>
-                <div class="rl">Finished git worktrees</div>
-                <div class="rd">
-                  Checkouts that agents left behind, once their work is merged
-                  or pushed and they have been unused for 3 days. Anything with
-                  unsaved work or unique files stays.
-                </div>
-              </div>
-              <span
-                class="switch"
-                data-on={cfg()!.worktreeCleanEnabled ? "true" : "false"}
-                role="switch"
-                aria-checked={cfg()!.worktreeCleanEnabled}
-                aria-label="Autopilot may remove finished git worktrees"
-              >
-                <input
-                  type="checkbox"
-                  class="sr-check"
-                  checked={cfg()!.worktreeCleanEnabled}
-                  onChange={(e) =>
-                    void patch({ worktreeCleanEnabled: e.currentTarget.checked })
-                  }
-                />
-              </span>
-            </div>
-
-            <div class="set-row">
-              <div>
-                <div class="rl">Per-run limit</div>
-                <div class="rd">
-                  A single automatic cleanup stops after this much. Largest items
-                  go first.
-                </div>
-              </div>
-              <div class="segmented" role="group" aria-label="Per-run limit">
-                <For each={CAP_CHOICES}>
-                  {(gib) => (
-                    <button
-                      type="button"
-                      data-on={
-                        cfg()!.maxAutoCleanBytes === gib * GIB ? "true" : "false"
-                      }
-                      onClick={() =>
-                        void patch({ maxAutoCleanBytes: gib * GIB })
-                      }
-                    >
-                      {gib} GB
-                    </button>
-                  )}
-                </For>
-              </div>
-            </div>
-
-            <div class="set-row">
-              <div>
-                <div class="rl">Destination</div>
-                <div class="rd">
-                  Recycle Bin keeps an undo. Permanent frees the space
-                  immediately.
-                </div>
-              </div>
-              <div class="segmented" role="group" aria-label="Destination">
-                <button
-                  type="button"
-                  data-on={cfg()!.toRecycleBin ? "true" : "false"}
-                  onClick={() => void patch({ toRecycleBin: true })}
-                >
-                  Recycle
-                </button>
-                <button
-                  type="button"
-                  data-on={!cfg()!.toRecycleBin ? "true" : "false"}
-                  onClick={() => void patch({ toRecycleBin: false })}
-                >
-                  Permanent
-                </button>
-              </div>
-            </div>
-
-            <Show when={eligible().length > 0}>
-              <div class="auto-rules">
-                <div class="auto-rules-head">
-                  Rules autopilot will use ({eligible().filter((r) => ruleEnabled(r.id)).length}
-                  {" of "}
-                  {eligible().length})
-                </div>
-                <For each={eligible()}>
-                  {(rule) => (
-                    <label class="auto-rule">
-                      <input
-                        type="checkbox"
-                        checked={ruleEnabled(rule.id)}
-                        onChange={(e) =>
-                          toggleRule(rule.id, e.currentTarget.checked)
-                        }
-                      />
-                      <span class="auto-rule-body">
-                        <span class="auto-rule-label">{rule.label}</span>
-                        <span class="auto-rule-note">{rule.note}</span>
-                      </span>
-                    </label>
-                  )}
-                </For>
-              </div>
-            </Show>
+                {(m) => (
+                  <option value={String(m)} selected={m === cfg().idleMinutes}>
+                    {m} min
+                  </option>
+                )}
+              </For>
+            </select>
           </Show>
-        </div>
-
-        {/* ---------------------------------------------------------------
-            Staying resident
-            --------------------------------------------------------------- */}
-        <div class="card set-card">
-          <div class="h">Staying available</div>
-          <div class="auto-note">
-            Windows has no way to wake an app when a disk fills up, so Safai
-            stays in the notification area to watch. It sits at background I/O
-            priority while it works, which keeps scans out of the way of
-            whatever you're doing.
-          </div>
-
-          <div class="set-row">
-            <div>
-              <div class="rl">Start with Windows</div>
-              <div class="rd">
-                Launches hidden to the tray at sign-in.
-                <Show when={cfg()!.autostart !== status()!.autostartRegistered}>
-                  {" "}
-                  <span class="auto-warn">Could not update the startup entry.</span>
-                </Show>
-              </div>
-            </div>
-            <span
-              class="switch"
-              data-on={cfg()!.autostart ? "true" : "false"}
-              role="switch"
-              aria-checked={cfg()!.autostart}
-              aria-label="Start with Windows"
-            >
-              <input
-                type="checkbox"
-                class="sr-check"
-                checked={cfg()!.autostart}
-                onChange={(e) =>
-                  void patch({ autostart: e.currentTarget.checked })
-                }
-              />
-            </span>
-          </div>
-
-          <div class="set-row">
-            <div>
-              <div class="rl">Close to tray</div>
-              <div class="rd">
-                Closing the window keeps automation alive. Quit from the tray
-                menu to exit fully.
-              </div>
-            </div>
-            <span
-              class="switch"
-              data-on={cfg()!.minimizeToTray ? "true" : "false"}
-              role="switch"
-              aria-checked={cfg()!.minimizeToTray}
-              aria-label="Close to tray"
-            >
-              <input
-                type="checkbox"
-                class="sr-check"
-                checked={cfg()!.minimizeToTray}
-                onChange={(e) =>
-                  void patch({ minimizeToTray: e.currentTarget.checked })
-                }
-              />
-            </span>
-          </div>
-
-          <div class="set-row">
-            <div>
-              <div class="rl">Notify me</div>
-              <div class="rd">A short summary after each automatic run.</div>
-            </div>
-            <span
-              class="switch"
-              data-on={cfg()!.notify ? "true" : "false"}
-              role="switch"
-              aria-checked={cfg()!.notify}
-              aria-label="Notify after automatic runs"
-            >
-              <input
-                type="checkbox"
-                class="sr-check"
-                checked={cfg()!.notify}
-                onChange={(e) => void patch({ notify: e.currentTarget.checked })}
-              />
-            </span>
-          </div>
-        </div>
-
-        {/* ---------------------------------------------------------------
-            History
-            --------------------------------------------------------------- */}
-        <div class="card set-card">
-          <div class="h">Recent runs</div>
-          <Show
-            when={status()!.history.length > 0}
-            fallback={
-              <div class="auto-note">
-                Nothing yet. Runs show up here with what they found and removed.
-              </div>
-            }
+          <Toggle
+            label="Wait until I'm away"
+            on={cfg().runOnlyWhenIdle}
+            onChange={(runOnlyWhenIdle) => void patch({ runOnlyWhenIdle })}
+          />
+        </Row>
+        <Row label="Not on battery" hint="Ignored when a drive is nearly full.">
+          <Toggle
+            label="Not on battery"
+            on={cfg().skipOnBattery}
+            onChange={(skipOnBattery) => void patch({ skipOnBattery })}
+          />
+        </Row>
+        <Row
+          label="Start with Windows"
+          hint={
+            cfg().autostart !== st().autostartRegistered ? (
+              <span class="warn-text">Windows didn't accept the change.</span>
+            ) : (
+              "Opens quietly in the notification area."
+            )
+          }
+        >
+          <Toggle
+            label="Start with Windows"
+            on={cfg().autostart}
+            onChange={(autostart) => void patch({ autostart })}
+          />
+        </Row>
+        <Row
+          label="Keep running when I close the window"
+          hint="Needed for background checks. Quit from the notification area icon."
+        >
+          <Toggle
+            label="Keep running when I close the window"
+            on={cfg().minimizeToTray}
+            onChange={(minimizeToTray) => void patch({ minimizeToTray })}
+          />
+        </Row>
+        <Row label="Notify me after each run">
+          <Toggle
+            label="Notify me after each run"
+            on={cfg().notify}
+            onChange={(notify) => void patch({ notify })}
+          />
+        </Row>
+        <Show when={cfg().autoClean}>
+          <Row label="Most to remove in one run" hint="Largest items go first.">
+            <Segmented
+              label="Most to remove in one run"
+              options={[5, 20, 50, 100].map((gb) => ({
+                value: gb * GIB,
+                label: `${gb} GB`,
+              }))}
+              value={cfg().maxAutoCleanBytes}
+              onChange={(maxAutoCleanBytes) => void patch({ maxAutoCleanBytes })}
+            />
+          </Row>
+          <Row
+            label={'Include "Check first" items'}
+            hint="They come back, but can cost you a rebuild or a download."
           >
-            <For each={status()!.history}>
+            <Toggle
+              label="Include Check first items"
+              on={cfg().autoCleanTiers.includes("review")}
+              onChange={(on) =>
+                void patch({ autoCleanTiers: on ? ["safe", "review"] : ["safe"] })
+              }
+            />
+          </Row>
+          <For each={eligible()}>
+            {(rule) => (
+              <Row label={rule.label} hint={rule.note}>
+                <Toggle
+                  label={rule.label}
+                  on={isRuleAllowed(cfg().autoCleanRuleIds, rule.id)}
+                  onChange={(on) =>
+                    void patch({
+                      autoCleanRuleIds: nextRuleAllowList(
+                        cfg().autoCleanRuleIds,
+                        eligible().map((r) => r.id),
+                        rule.id,
+                        on,
+                      ),
+                    })
+                  }
+                />
+              </Row>
+            )}
+          </For>
+        </Show>
+      </Disclosure>
+
+      <Show when={st().history.length > 0}>
+        <section>
+          <h2>Recent runs</h2>
+          <div class="card">
+            <For each={st().history.slice(0, 8)}>
               {(run) => (
-                <div class="auto-run">
-                  <div class="auto-run-main">
-                    <span class="auto-run-when" title={formatClock(run.at)}>
-                      {formatRelative(run.at)}
-                    </span>
-                    <span class="auto-run-trigger">
-                      {TRIGGER_LABELS[run.trigger]}
-                    </span>
-                  </div>
-                  <div class="auto-run-detail">
-                    <Show
-                      when={run.cleanedItems > 0}
-                      fallback={
-                        <>
-                          Found {formatBytes(run.reclaimableBytes)} across{" "}
-                          {run.scannedItems} item
-                          {run.scannedItems === 1 ? "" : "s"}
-                        </>
-                      }
-                    >
-                      Freed {formatBytes(run.reclaimedBytes)} · {run.cleanedItems}{" "}
-                      removed
-                      <Show when={run.skippedItems > 0}>
-                        {" "}
-                        · {run.skippedItems} skipped
-                      </Show>
-                    </Show>
-                    <Show when={run.error}>
-                      <span class="auto-warn"> · {run.error}</span>
-                    </Show>
-                  </div>
-                </div>
+                <Row
+                  label={runSummary(run)}
+                  hint={`${TRIGGERS[run.trigger]}, ${formatRelative(run.at)}`}
+                />
               )}
             </For>
-          </Show>
-        </div>
+          </div>
+        </section>
       </Show>
-    </div>
+    </>
   );
 };
 

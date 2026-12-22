@@ -61,5 +61,17 @@ pub enum DeleteEvent {
 pub struct DeleteReport {
     pub deleted: u32,
     pub reclaimed_bytes: u64,
+    /// Paths (or ids that resolved to nothing) that were left alone.
     pub skipped: Vec<String>,
+    /// Why, in the same order as `skipped`.
+    #[serde(default)]
+    pub skipped_details: Vec<SkippedDetail>,
+}
+
+/// One item a delete left alone, and the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedDetail {
+    pub path: String,
+    pub reason: String,
 }

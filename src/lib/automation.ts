@@ -22,15 +22,14 @@ import type {
 /**
  * Is the user doing something an automatic scan would ruin?
  *
- * A live scan or cleanup always counts. The `results` phase only counts while
- * the Clean view is actually on screen: that's when a selection is being built
- * from ids the backend still holds. Once they navigate away, the phase is just
- * a bookmark — and if it kept the gate held, automation would defer forever,
- * since nothing ever clears `results` on its own.
+ * A live scan or cleanup always counts. The `results` phase counts only while
+ * someone is really working on it: Clean is on screen and the window was used
+ * recently (`active`). The app opens on the last results, often straight into
+ * the tray, so without that automation would be put off forever.
  */
-export function isUiEngaged(phase: Phase, view: View): boolean {
+export function isUiEngaged(phase: Phase, view: View, active: boolean): boolean {
   if (phase === "scanning" || phase === "cleaning") return true;
-  return phase === "results" && view === "clean";
+  return phase === "results" && view === "clean" && active;
 }
 
 /**

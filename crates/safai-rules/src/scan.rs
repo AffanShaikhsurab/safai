@@ -479,11 +479,16 @@ fn discover_with_progress(
 /// many times and can take a while on a machine with hundreds of checkouts.
 fn inspect_checkouts(
     git_dirs: &[PathBuf],
+    scope: &[PathBuf],
+    cancel: &AtomicBool,
     found_bytes: u64,
     on_event: &mut dyn FnMut(ScanEvent),
 ) -> Vec<Inspected> {
     std::thread::scope(|s| {
-        let handle = s.spawn(|| worktrees::inspect_all(&worktrees::collect(git_dirs)));
+        let handle = s.spawn(|| {
+            let checkouts = worktrees::collect(git_dirs, scope, cancel);
+            worktrees::inspect_all(&checkouts, cancel)
+        });
         while !handle.is_finished() {
             std::thread::sleep(SIZE_PROGRESS_INTERVAL);
             on_event(ScanEvent::Progress {
@@ -519,8 +524,13 @@ fn checkout_note(info: &GitInfo) -> String {
 }
 
 /// Attach project context to each artifact: project root, kind, and last
-/// activity. Activity is computed once per project, in parallel.
-fn describe_projects(artifacts: Vec<DevArtifact>) -> Vec<(DevArtifact, DevInfo)> {
+/// activity. Activity is computed once per project, in parallel. Once `cancel`
+/// is set the rest is left out: it could no longer be measured anyway, and
+/// these checks add up to many seconds.
+fn describe_projects(
+    artifacts: Vec<DevArtifact>,
+    cancel: &AtomicBool,
+) -> Vec<(DevArtifact, DevInfo)> {
     use rayon::prelude::*;
     use std::collections::HashMap;
 
@@ -533,6 +543,7 @@ fn describe_projects(artifacts: Vec<DevArtifact>) -> Vec<(DevArtifact, DevInfo)>
     // repo actually tracks (committed fixtures / vendored deps are source).
     let rooted: Vec<(DevArtifact, PathBuf)> = artifacts
         .into_par_iter()
+        .filter(|_| !cancel.load(Ordering::Relaxed))
         .filter_map(|a| {
             let root = dev::project_root_for(&a.path);
             if root.join(".git").exists() && dev::is_tracked_by_git(&root, &a.path) {
@@ -551,6 +562,7 @@ fn describe_projects(artifacts: Vec<DevArtifact>) -> Vec<(DevArtifact, DevInfo)>
     }
     let infos: HashMap<PathBuf, (String, Option<u64>)> = roots
         .into_par_iter()
+        .filter(|_| !cancel.load(Ordering::Relaxed))
         .map(|(root, eco)| {
             let kind = dev::project_kind(&root, eco);
             let active = dev::last_active_secs(&root, now);
@@ -560,11 +572,8 @@ fn describe_projects(artifacts: Vec<DevArtifact>) -> Vec<(DevArtifact, DevInfo)>
 
     rooted
         .into_iter()
-        .map(|(a, root)| {
-            let (kind, active) = infos
-                .get(&root)
-                .cloned()
-                .unwrap_or_else(|| (a.spec.ecosystem.to_string(), None));
+        .filter_map(|(a, root)| {
+            let (kind, active) = infos.get(&root).cloned()?;
             let name = root
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -576,7 +585,7 @@ fn describe_projects(artifacts: Vec<DevArtifact>) -> Vec<(DevArtifact, DevInfo)>
                 ecosystem: a.spec.ecosystem.to_string(),
                 last_active_secs: active,
             };
-            (a, info)
+            Some((a, info))
         })
         .collect()
 }
@@ -725,7 +734,14 @@ pub fn run_scan(
             ));
         }
         let mut removable: Vec<PathBuf> = Vec::new();
-        for found in inspect_checkouts(&discovery.git_dirs, found_bytes, on_event) {
+        let inspected = inspect_checkouts(
+            &discovery.git_dirs,
+            &cfg.project_scan_roots,
+            cancel,
+            found_bytes,
+            on_event,
+        );
+        for found in inspected {
             if !found.risks.is_empty() {
                 kept_checkouts.push(found.kept());
                 continue;
@@ -775,7 +791,7 @@ pub fn run_scan(
             rules_checked: 0,
             rules_total: 0,
         });
-        for (artifact, dev) in describe_projects(artifacts) {
+        for (artifact, dev) in describe_projects(artifacts, cancel) {
             let spec = artifact.spec;
             dir_jobs.push(PendingDir {
                 disp: display_path(&artifact.path),

@@ -102,7 +102,11 @@ interface Comet {
   age: number;
 }
 
-/** Comet visible lifetime, in frames. */
+/** Frames per second. The pixels are coarse, so more is not visible. */
+const FPS = 20;
+/** Comet speeds are per frame at 60 fps. */
+const STEP = 60 / FPS;
+/** Comet visible lifetime, in 60 fps frames. */
 const COMET_LIFE = 200;
 /** Max concurrent comets. Two is already generous for "rare". */
 const MAX_COMETS = 2;
@@ -236,9 +240,11 @@ const PixelSky: Component = () => {
       ctx.fillRect(0, 0, w, h);
     }
 
-    function drawStars(p: SkyPalette, t: number, motion: boolean) {
+    /** `moving` picks the twinkling stars; the others belong to the still layer. */
+    function drawStars(p: SkyPalette, t: number, motion: boolean, moving: boolean) {
       if (!ctx) return;
       for (const s of stars) {
+        if ((motion && !!s.tw) !== moving) continue;
         let a = s.b;
         if (s.tw && motion) {
           a *= 0.68 + 0.32 * Math.sin(t * 0.0011 * s.sp + s.ph);
@@ -320,10 +326,32 @@ const PixelSky: Component = () => {
       ctx.fillRect(0, base - 4, w, h - base + 4);
     }
 
+    /**
+     * Everything that never moves, drawn once. Repainting two full-window
+     * gradients and a thousand stars per frame was most of the sky's cost.
+     */
+    let still: HTMLCanvasElement | null = null;
+    let stillKey = "";
+    function drawStill(p: SkyPalette, t: number, motion: boolean) {
+      const key = `${appStore.state.theme}:${geometryKey}:${motion}`;
+      if (!still || stillKey !== key) {
+        stillKey = key;
+        still ??= document.createElement("canvas");
+        still.width = w;
+        still.height = h;
+        const screen = ctx;
+        ctx = still.getContext("2d", { alpha: false });
+        drawBackdrop(p);
+        drawStars(p, 0, motion, false);
+        ctx = screen;
+      }
+      ctx?.drawImage(still, 0, 0);
+      if (motion) drawStars(p, t, motion, true);
+    }
+
     function paint(t: number, prefs: SkyPrefs, motion: boolean) {
       const p = palette();
-      drawBackdrop(p);
-      drawStars(p, t, motion);
+      drawStill(p, t, motion);
 
       if (motion) {
         if (prefs.comets > 0 && t > nextComet && comets.length < MAX_COMETS) {
@@ -333,9 +361,9 @@ const PixelSky: Component = () => {
           nextComet = t + rand(3800, 10500) / prefs.comets;
         }
         for (const c of comets) {
-          c.x += c.dx;
-          c.y += c.dy;
-          c.age += 1;
+          c.x += c.dx * STEP;
+          c.y += c.dy * STEP;
+          c.age += STEP;
         }
         comets = comets.filter(
           (c) =>
@@ -419,10 +447,16 @@ const PixelSky: Component = () => {
       }
 
       nextComet = performance.now() + 900;
+      let last = 0;
       const loop = (t: number) => {
-        paint(t, prefs, true);
+        // Nobody is looking when another window has focus; hold still then.
+        if (t - last >= 1000 / FPS && document.hasFocus()) {
+          last = t;
+          paint(t, prefs, true);
+        }
         raf = requestAnimationFrame(loop);
       };
+      paint(performance.now(), prefs, true);
       raf = requestAnimationFrame(loop);
     }
 
@@ -434,8 +468,9 @@ const PixelSky: Component = () => {
         if (appStore.state.theme === "pulsar") return;
         const prefs = { ...appStore.state.sky };
         if (!resize(prefs)) return;
-        // With motion off nothing repaints on its own, so draw the new size now.
-        if (raf === null) paint(performance.now(), prefs, false);
+        // Resizing wiped the canvas, and the loop may be holding still.
+        if (raf === null) start(prefs, false);
+        else paint(performance.now(), prefs, true);
       });
       observer.observe(canvas);
     }

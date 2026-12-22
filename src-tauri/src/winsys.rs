@@ -79,6 +79,58 @@ pub fn disk_free_total(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
+/// Size and item count of the Recycle Bin on every drive.
+#[cfg(windows)]
+pub fn recycle_bin() -> Option<crate::dto::RecycleBin> {
+    use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    // SAFETY: a null root means "all drives"; `info` is a correctly sized
+    // struct that outlives the call.
+    let hr = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) };
+    (hr >= 0).then_some(crate::dto::RecycleBin {
+        bytes: info.i64Size.max(0) as u64,
+        items: info.i64NumItems.max(0) as u64,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn recycle_bin() -> Option<crate::dto::RecycleBin> {
+    None
+}
+
+/// Permanently empty the Recycle Bin on every drive.
+#[cfg(windows)]
+pub fn empty_recycle_bin() -> std::result::Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{
+        SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    };
+
+    // SAFETY: no owner window and a null root ("all drives") are both allowed.
+    let hr = unsafe {
+        SHEmptyRecycleBinW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        )
+    };
+    // Windows also reports failure for a bin that was already empty.
+    if hr >= 0 || recycle_bin().is_some_and(|bin| bin.items == 0) {
+        Ok(())
+    } else {
+        Err(format!("Windows could not empty the Recycle Bin ({hr:#x})"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn empty_recycle_bin() -> std::result::Result<(), String> {
+    Err("only available on Windows".to_string())
+}
+
 /// Root paths (`C:\`, `D:\`, …) of every local fixed drive.
 ///
 /// Removable, network, optical and RAM drives are left out on purpose: the

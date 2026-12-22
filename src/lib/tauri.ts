@@ -11,13 +11,15 @@ import type {
   DeletePlan,
   DeleteReport,
   DriveEntry,
-  DriveInfo,
+  RecycleBin,
   RuleInfo,
+  SavedScan,
   ScanEvent,
   ScanReport,
   ScanRequest,
   ScheduleConfig,
-  ToolInfo,
+  StorageMap,
+  UsageProgress,
 } from "./types";
 
 /**
@@ -34,9 +36,12 @@ export function scan(
   return invoke<ScanReport>("scan", { request, onEvent: channel });
 }
 
-/** Flip the backend cancel flag for an in-flight scan. */
-export function cancelScan(): Promise<void> {
-  return invoke<void>("cancel_scan");
+/**
+ * Ask the scan, cleanup or storage check in flight to stop. With `discard`, a
+ * scan's findings so far are thrown away instead of becoming the last results.
+ */
+export function cancelWork(discard: boolean): Promise<void> {
+  return invoke<void>("cancel_scan", { discard });
 }
 
 /** Dry-run: validate + size the selected items before any deletion. */
@@ -63,9 +68,40 @@ export function openPath(path: string): Promise<void> {
   return invoke<void>("open_path", { path });
 }
 
-/** Which dev tools are installed (UI chips + rule gating). */
-export function detectTools(): Promise<ToolInfo[]> {
-  return invoke<ToolInfo[]>("detect_tools");
+/** The newest scan the backend can still act on, or null. */
+export function lastScan(): Promise<SavedScan | null> {
+  return invoke<SavedScan | null>("last_scan");
+}
+
+/** What the Recycle Bin holds, or null when Windows won't say. */
+export function recycleBin(): Promise<RecycleBin | null> {
+  return invoke<RecycleBin | null>("recycle_bin");
+}
+
+/** Permanently empty the Recycle Bin. Always ask the user first. */
+export function emptyRecycleBin(): Promise<void> {
+  return invoke<void>("empty_recycle_bin");
+}
+
+/**
+ * Measure what fills each drive. Read-only, takes minutes on a full drive.
+ * Resolves to null when stopped with `cancelWork`.
+ */
+export function mapStorage(
+  drives: string[],
+  onProgress: (progress: UsageProgress) => void,
+): Promise<StorageMap | null> {
+  const channel = new Channel<UsageProgress>();
+  channel.onmessage = onProgress;
+  return invoke<StorageMap | null>("map_storage", {
+    drives,
+    onProgress: channel,
+  });
+}
+
+/** The storage map from last time, or null. */
+export function lastStorageMap(): Promise<StorageMap | null> {
+  return invoke<StorageMap | null>("last_storage_map");
 }
 
 /** Suggested scan roots (home, known cache dirs). */
@@ -76,21 +112,6 @@ export function defaultRoots(): Promise<string[]> {
 /** Every readable fixed drive, with label and free space. */
 export function listDrives(): Promise<DriveEntry[]> {
   return invoke<DriveEntry[]>("list_drives");
-}
-
-/** Free/total space for the header gauge. */
-export function driveInfo(path: string): Promise<DriveInfo> {
-  return invoke<DriveInfo>("drive_info", { path });
-}
-
-/**
- * Open a native folder picker. Returns the chosen path, or `null` if the user
- * cancelled. With `directory: true` + `multiple: false`, the dialog resolves to
- * a single path string or null.
- */
-export async function pickFolder(): Promise<string | null> {
-  const selected = await open({ directory: true, multiple: false });
-  return typeof selected === "string" ? selected : null;
 }
 
 /**

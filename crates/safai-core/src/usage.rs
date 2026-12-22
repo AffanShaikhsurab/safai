@@ -10,6 +10,7 @@
 //! allocation size and file id of every entry, so there is no per-file syscall.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -17,7 +18,9 @@ use std::sync::Mutex;
 /// One directory entry, as needed for accounting.
 #[derive(Debug)]
 pub struct UsageEntry {
-    pub name: String,
+    /// Exactly as the filesystem spells it, so that joining it finds the entry
+    /// again even when it isn't valid Unicode.
+    pub name: OsString,
     /// A real folder; links and junctions are not.
     pub is_dir: bool,
     /// Bytes occupied on disk.
@@ -89,7 +92,7 @@ pub fn walk_usage<T: Clone + Send + Sync>(
         for e in entries {
             if e.is_dir {
                 let child = dir.join(&e.name);
-                let child_state = (ctx.enter)(&state, &child, &e.name);
+                let child_state = (ctx.enter)(&state, &child, &e.name.to_string_lossy());
                 s.spawn(move |s| go(s, ctx, child, child_state));
             } else if e.allocated > 0 && ctx.seen.first_time(0, e.file_id) {
                 bytes += e.allocated;
@@ -120,7 +123,7 @@ pub fn walk_usage<T: Clone + Send + Sync>(
 #[cfg(windows)]
 pub fn read_usage(dir: &Path) -> Option<Vec<UsageEntry>> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     const FILE_LIST_DIRECTORY: u32 = 1;
     const SHARE_ALL: u32 = 7;
@@ -223,7 +226,7 @@ pub fn read_usage(dir: &Path) -> Option<Vec<UsageEntry>> {
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            let name = String::from_utf16_lossy(&units);
+            let name = OsString::from_wide(&units);
             if name != "." && name != ".." {
                 let attrs = u32_at(at + ATTRIBUTES);
                 let dir = attrs & ATTR_DIRECTORY != 0;
@@ -244,20 +247,31 @@ pub fn read_usage(dir: &Path) -> Option<Vec<UsageEntry>> {
 
 #[cfg(not(windows))]
 pub fn read_usage(dir: &Path) -> Option<Vec<UsageEntry>> {
-    std::fs::metadata(dir).ok()?;
-    Some(
-        crate::read_dir_fast(dir)
-            .into_iter()
-            .filter_map(|e| {
-                Some(UsageEntry {
-                    name: e.path.file_name()?.to_string_lossy().into_owned(),
-                    is_dir: e.is_dir,
-                    allocated: e.size,
-                    file_id: 0,
-                })
+    use std::os::unix::fs::MetadataExt;
+    let entries = std::fs::read_dir(dir)
+        .ok()?
+        // A listing that breaks off is no listing, but a file that vanished
+        // meanwhile must not hide the others.
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let entries = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let md = entry.metadata().ok()?; // does not follow links
+            Some(UsageEntry {
+                name: entry.file_name(),
+                is_dir: md.is_dir(),
+                allocated: if md.is_dir() { 0 } else { md.blocks() * 512 },
+                // Only a file with several names can be counted twice.
+                file_id: if md.nlink() > 1 {
+                    md.ino() ^ md.dev().rotate_left(40)
+                } else {
+                    0
+                },
             })
-            .collect(),
-    )
+        })
+        .collect();
+    Some(entries)
 }
 
 #[cfg(all(test, windows))]

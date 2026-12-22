@@ -55,10 +55,13 @@ pub enum DeleteOutcome {
 ///   leaving a partly deleted tree behind.
 pub fn delete_path(path: &Path, to_recycle_bin: bool) -> DeleteOutcome {
     if !to_recycle_bin {
-        let result = if path.is_dir() {
-            remove_dir_all_robust(path)
-        } else {
-            remove_file_robust(path)
+        let result = match fs::symlink_metadata(path) {
+            Ok(md) if md.is_dir() => remove_dir_all_robust(path),
+            // `md` describes a link itself, so its target is never entered.
+            Ok(_) => remove_file_robust(path),
+            // Something else removed it first, which is what we wanted.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
         };
         return match result {
             Ok(()) => DeleteOutcome::Success,
@@ -89,7 +92,7 @@ pub fn delete_path(path: &Path, to_recycle_bin: bool) -> DeleteOutcome {
 /// This does NOT guarantee deletion will succeed, but catches the common case
 /// of already-deleted items and obvious permission problems up front.
 pub fn preflight_check(path: &Path) -> Result<(), String> {
-    if !path.exists() {
+    if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         // Already gone — treat as success upstream.
         return Err("already deleted".to_string());
     }
@@ -114,19 +117,38 @@ pub fn preflight_check(path: &Path) -> Result<(), String> {
 pub fn remove_dir_all_robust(path: &Path) -> io::Result<()> {
     // Use extended-length path prefix for long path support on Windows.
     let work_path = to_extended_length(path);
+    if fs::symlink_metadata(&work_path)?.is_symlink() {
+        return remove_link(&work_path);
+    }
     remove_dir_contents_robust(&work_path)?;
     remove_dir_with_retry(&work_path)
 }
 
 /// Remove a single file with retry logic for transient locks + read-only.
+/// A link is removed itself; what it points at stays.
 pub fn remove_file_robust(path: &Path) -> io::Result<()> {
     let work_path = to_extended_length(path);
-    remove_file_with_retry(&work_path)
+    match fs::symlink_metadata(&work_path) {
+        Ok(md) if md.is_symlink() => remove_link(&work_path),
+        Ok(_) => remove_file_with_retry(&work_path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Remove a link without following it. A directory link must go through
+/// RemoveDirectory.
+fn remove_link(path: &Path) -> io::Result<()> {
+    if is_directory_entry(path) {
+        remove_dir_with_retry(path)
+    } else {
+        remove_file_with_retry(path)
+    }
+}
 
 /// Empty `dir`. Keeps going past entries that can't be removed (so one locked
 /// file doesn't strand gigabytes next to it) and returns the first error.
@@ -136,18 +158,18 @@ fn remove_dir_contents_robust(dir: &Path) -> io::Result<()> {
     let mut first_err: Option<io::Error> = None;
     let mut subdirs: Vec<PathBuf> = Vec::new();
 
-    for entry in fs::read_dir(dir)?.flatten() {
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
-        // Links come first: std reports a junction as `is_symlink`, not
-        // `is_dir`, and a directory link must go through RemoveDirectory.
-        // Neither call follows the link.
-        let result = if ft.is_symlink() || is_reparse_point(&path) {
-            if is_directory_entry(&path) {
-                remove_dir_with_retry(&path)
-            } else {
-                remove_file_with_retry(&path)
+    for entry in fs::read_dir(dir)? {
+        let (path, ft) = match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+            Ok(found) => found,
+            Err(e) => {
+                first_err.get_or_insert(e);
+                continue;
             }
+        };
+        // Links come first: std reports a junction as `is_symlink`, not
+        // `is_dir`.
+        let result = if ft.is_symlink() || is_reparse_point(&path) {
+            remove_link(&path)
         } else if ft.is_dir() {
             subdirs.push(path);
             continue;
@@ -276,12 +298,19 @@ fn to_extended_length(path: &Path) -> PathBuf {
         let s = path.to_string_lossy();
         if s.starts_with(r"\\?\") {
             path.to_path_buf()
-        } else if let Ok(canonical) = fs::canonicalize(path) {
-            // canonicalize on Windows already produces \\?\ prefix
-            canonical
         } else {
-            // Fallback: try to use the path as-is.
-            path.to_path_buf()
+            // canonicalize on Windows already produces the \\?\ prefix. Only
+            // the parent goes through it: resolving `path` too would turn a
+            // link into the folder it points at.
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            match (
+                absolute.parent().map(fs::canonicalize),
+                absolute.file_name(),
+            ) {
+                (Some(Ok(parent)), Some(name)) => parent.join(name),
+                // Fallback: try to use the path as-is.
+                _ => absolute,
+            }
         }
     }
     #[cfg(not(windows))]
@@ -398,12 +427,40 @@ fn short_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// Make every delete inside `dir` fail (or work again), while renaming the
+/// folders above it still works.
+#[cfg(all(test, windows))]
+pub(crate) fn deny_delete(dir: &Path, deny: bool) {
+    for p in fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .chain([dir.to_path_buf()])
+    {
+        let mut cmd = std::process::Command::new("icacls");
+        cmd.arg(&p);
+        if deny {
+            cmd.args(["/deny", "*S-1-1-0:(DE,DC)"]);
+        } else {
+            cmd.args(["/remove:d", "*S-1-1-0"]);
+        }
+        assert!(cmd.output().unwrap().status.success());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod junction_tests {
     use super::*;
 
     /// pnpm fills `node_modules` with junctions. Deleting such a tree must
     /// remove the links, succeed, and never touch what they point at.
+    #[test]
+    fn a_path_that_vanished_counts_as_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone");
+        assert!(matches!(delete_path(&gone, false), DeleteOutcome::Success));
+        assert!(remove_file_robust(&gone).is_ok());
+    }
+
     #[test]
     fn deletes_tree_containing_junctions_without_following_them() {
         let tmp = tempfile::tempdir().unwrap();
@@ -425,5 +482,23 @@ mod junction_tests {
 
         assert!(!nm.exists());
         assert!(store.join("keep.txt").exists());
+
+        // The same when the thing being deleted is itself a link.
+        for delete in [
+            |p: &Path| matches!(delete_path(p, false), DeleteOutcome::Success),
+            |p: &Path| remove_dir_all_robust(p).is_ok(),
+        ] {
+            let root_link = tmp.path().join("root-link");
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&root_link)
+                .arg(&store)
+                .output()
+                .unwrap();
+            assert!(ok.status.success());
+            assert!(delete(&root_link));
+            assert!(fs::symlink_metadata(&root_link).is_err());
+            assert!(store.join("keep.txt").exists());
+        }
     }
 }

@@ -791,8 +791,8 @@ async fn execute(app: &AppHandle, rt: &Arc<ScheduleRuntime>, trigger: TriggerKin
                 // The report handed back to the UI must not advertise space
                 // that no longer exists, so drop what was actually removed.
                 let removed = removed_ids.lock().unwrap().clone();
-                report = prune_report(report, &removed);
-                remember_items(app, &report);
+                crate::session::prune_report(&mut report, &removed);
+                app.state::<SafaiState>().forget_items(&removed);
             }
         }
     }
@@ -851,33 +851,6 @@ fn finish(
     }
     push_status(app);
     notify_result(app, &rt.config(), &record);
-}
-
-/// Replace the backend's id→item map so UI actions resolve against the newest
-/// findings.
-fn remember_items(app: &AppHandle, report: &ScanReport) {
-    let state = app.state::<SafaiState>();
-    let mut items = state.last_items.lock().unwrap();
-    items.clear();
-    for group in &report.groups {
-        for item in &group.items {
-            items.insert(item.id.clone(), item.clone());
-        }
-    }
-}
-
-/// Drop `removed` ids from a report and re-total it.
-fn prune_report(mut report: ScanReport, removed: &std::collections::HashSet<String>) -> ScanReport {
-    if removed.is_empty() {
-        return report;
-    }
-    for group in &mut report.groups {
-        group.items.retain(|item| !removed.contains(&item.id));
-        group.total_bytes = group.items.iter().map(|i| i.size_bytes).sum();
-    }
-    report.groups.retain(|group| !group.items.is_empty());
-    report.total_reclaimable_bytes = report.groups.iter().map(|g| g.total_bytes).sum();
-    report
 }
 
 /// Tell the user what happened, if they asked to be told and there's something
@@ -1025,10 +998,10 @@ mod tests {
 
     #[test]
     fn pruning_removes_deleted_items_and_retotals() {
-        let report = report_of(vec![item("a", 100), item("b", 250), item("c", 50)]);
+        let mut pruned = report_of(vec![item("a", 100), item("b", 250), item("c", 50)]);
         let removed: HashSet<String> = ["a", "c"].iter().map(|s| s.to_string()).collect();
 
-        let pruned = prune_report(report, &removed);
+        crate::session::prune_report(&mut pruned, &removed);
 
         assert_eq!(pruned.groups.len(), 1);
         assert_eq!(pruned.groups[0].items.len(), 1);
@@ -1039,10 +1012,10 @@ mod tests {
 
     #[test]
     fn pruning_drops_groups_that_end_up_empty() {
-        let report = report_of(vec![item("a", 100)]);
+        let mut pruned = report_of(vec![item("a", 100)]);
         let removed: HashSet<String> = std::iter::once("a".to_string()).collect();
 
-        let pruned = prune_report(report, &removed);
+        crate::session::prune_report(&mut pruned, &removed);
 
         assert!(
             pruned.groups.is_empty(),
@@ -1053,8 +1026,8 @@ mod tests {
 
     #[test]
     fn pruning_nothing_is_a_no_op() {
-        let report = report_of(vec![item("a", 100), item("b", 250)]);
-        let pruned = prune_report(report, &HashSet::new());
+        let mut pruned = report_of(vec![item("a", 100), item("b", 250)]);
+        crate::session::prune_report(&mut pruned, &HashSet::new());
 
         assert_eq!(pruned.groups[0].items.len(), 2);
         assert_eq!(pruned.total_reclaimable_bytes, 350);
@@ -1062,10 +1035,10 @@ mod tests {
 
     #[test]
     fn pruning_ignores_ids_that_were_never_in_the_report() {
-        let report = report_of(vec![item("a", 100)]);
+        let mut pruned = report_of(vec![item("a", 100)]);
         let removed: HashSet<String> = std::iter::once("ghost".to_string()).collect();
 
-        let pruned = prune_report(report, &removed);
+        crate::session::prune_report(&mut pruned, &removed);
         assert_eq!(pruned.total_reclaimable_bytes, 100);
     }
 
