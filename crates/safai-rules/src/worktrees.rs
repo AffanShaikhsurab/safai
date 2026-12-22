@@ -884,13 +884,19 @@ pub fn risks_after_rename(
 /// The linked worktree that `repo` has on record at `path`, even when the
 /// folder itself is gone.
 pub fn recorded_worktree(repo: &Path, path: &Path) -> Option<Checkout> {
-    let want = display_path(&path.join(".git")).to_lowercase();
+    // One folder can be spelled several ways (short names, links), so compare
+    // where the paths lead. The checkout may be gone; its parent is not.
+    let real = |checkout: &Path| {
+        let parent = std::fs::canonicalize(checkout.parent()?).ok()?;
+        Some(display_path(&parent.join(checkout.file_name()?)).to_lowercase())
+    };
+    let want = real(path)?;
     std::fs::read_dir(repo.join(".git").join("worktrees"))
         .ok()?
         .flatten()
         .find(|e| {
             std::fs::read_to_string(e.path().join("gitdir"))
-                .is_ok_and(|t| display_path(Path::new(t.trim())).to_lowercase() == want)
+                .is_ok_and(|t| Path::new(t.trim()).parent().and_then(real).as_ref() == Some(&want))
         })
         .map(|e| Checkout {
             path: path.to_path_buf(),
@@ -1185,6 +1191,33 @@ mod tests {
         forget(&wt);
         assert!(!lab.repo.join(".git/worktrees/wt").exists());
         assert!(git(&lab.repo, &["rev-parse", "--verify", "-q", "feat"]).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn record_is_found_when_the_path_is_spelled_differently() {
+        let lab = lab();
+        let wt = worktree(&lab, "wt", &["-b", "feat"]);
+        let alias = lab.root.join("alias");
+        let link = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(alias.to_string_lossy().replace('/', "\\"))
+            .arg(
+                wt.path
+                    .parent()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('/', "\\"),
+            )
+            .output()
+            .unwrap();
+        assert!(link.status.success());
+        fs::remove_dir_all(&wt.path).unwrap();
+
+        let found = recorded_worktree(&lab.repo, &alias.join("wt")).expect("record");
+        forget(&found);
+        assert!(!lab.repo.join(".git/worktrees/wt").exists());
+        assert!(recorded_worktree(&lab.repo, &alias.join("other")).is_none());
     }
 
     #[test]
