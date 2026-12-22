@@ -28,6 +28,12 @@
 //!
 //! Any other `BuildArtifact` finding is never auto-removed.
 //!
+//! Git worktrees and duplicate clones also have their own switch
+//! (`worktree_clean_enabled`). The scan only reports checkouts that hold
+//! nothing unique; on top of that autopilot wants the work merged or pushed and
+//! the checkout idle for [`WORKTREE_IDLE_DAYS`]. The delete engine then repeats
+//! the whole check right before removing one.
+//!
 //! Whatever survives is then sorted largest-first and accumulated up to
 //! `max_auto_clean_bytes`, so a capped run still frees the most space it can.
 
@@ -38,6 +44,11 @@ use super::config::{now_secs, ScheduleConfig};
 /// `rule_id` used by the scan's generic "this folder is big" discovery pass.
 /// Never eligible for automatic deletion.
 const DISCOVERY_RULE_ID: &str = "large-folder";
+
+/// Days a merged or pushed checkout must sit unused before autopilot takes it.
+/// Shorter than for projects: agents leave several behind every day, and
+/// nothing in them is unique.
+pub const WORKTREE_IDLE_DAYS: u64 = 3;
 
 /// The set of items an autopilot run will delete, plus why the rest were left.
 #[derive(Debug, Clone, Default)]
@@ -70,6 +81,16 @@ pub fn is_inactive_dev_artifact(item: &CleanupItem, cfg: &ScheduleConfig, now: u
     now.saturating_sub(last_active) >= threshold
 }
 
+/// Is this checkout finished work that has been left alone for a while?
+fn is_finished_checkout(item: &CleanupItem, now: u64) -> bool {
+    item.git.as_ref().is_some_and(|git| {
+        (git.merged || git.pushed)
+            && git
+                .last_active_secs
+                .is_some_and(|t| now.saturating_sub(t) >= WORKTREE_IDLE_DAYS * 86_400)
+    })
+}
+
 /// Is this single item eligible for automatic deletion under `cfg` at `now`?
 pub fn is_auto_eligible(item: &CleanupItem, cfg: &ScheduleConfig, now: u64) -> bool {
     // (1) Absolute floor — user data is never auto-removed.
@@ -81,6 +102,9 @@ pub fn is_auto_eligible(item: &CleanupItem, cfg: &ScheduleConfig, now: u64) -> b
         return cfg.dev_clean_enabled
             && item.regenerates
             && is_inactive_dev_artifact(item, cfg, now);
+    }
+    if item.category == Category::Worktree {
+        return cfg.worktree_clean_enabled && is_finished_checkout(item, now);
     }
     // (2) + (3) Within the user's chosen tiers and categories.
     if !cfg.auto_clean_tiers.contains(&item.tier) {
@@ -166,6 +190,7 @@ mod tests {
             note: String::new(),
             selected_by_default: tier == SafetyTier::Safe,
             dev: None,
+            git: None,
         }
     }
 
@@ -217,6 +242,51 @@ mod tests {
     }
 
     #[test]
+    fn worktrees_need_the_switch_finished_work_and_idle_time() {
+        let wt = |id: &str, merged, pushed, idle: Option<u64>| CleanupItem {
+            git: Some(safai_rules::GitInfo {
+                kind: safai_rules::CheckoutKind::Worktree,
+                repo: "C:/code/app".into(),
+                branch: Some(id.into()),
+                merged,
+                pushed,
+                last_active_secs: idle.map(|d| NOW - d * DAY),
+            }),
+            ..item(
+                id,
+                "git-worktree",
+                Category::Worktree,
+                SafetyTier::Review,
+                1000,
+                false,
+            )
+        };
+        let items = vec![
+            wt("merged", true, false, Some(4)),
+            wt("pushed", false, true, Some(3)),
+            wt("local-only", false, false, Some(90)),
+            wt("fresh", true, true, Some(1)),
+            wt("unknown", true, true, None),
+        ];
+        // The category whitelist alone must not enable it.
+        let off = ScheduleConfig {
+            auto_clean_categories: vec![Category::Worktree],
+            auto_clean_tiers: vec![SafetyTier::Safe, SafetyTier::Review],
+            ..Default::default()
+        };
+        assert!(select_auto_clean_at(&report(items.clone()), &off, NOW).is_empty());
+
+        let on = ScheduleConfig {
+            worktree_clean_enabled: true,
+            ..Default::default()
+        };
+        let plan = select_auto_clean_at(&report(items), &on, NOW);
+        let mut ids: Vec<&str> = plan.items.iter().map(|i| i.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["merged", "pushed"]);
+    }
+
+    #[test]
     fn build_artifacts_without_project_context_are_never_auto_cleaned() {
         let cfg = ScheduleConfig {
             dev_clean_enabled: true,
@@ -250,6 +320,7 @@ mod tests {
             }],
             scanned_roots: Vec::new(),
             warnings: Vec::new(),
+            kept_checkouts: Vec::new(),
         }
     }
 

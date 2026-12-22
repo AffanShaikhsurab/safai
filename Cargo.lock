@@ -3288,6 +3288,7 @@ name = "safai-engine"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "safai-core",
  "safai-rules",
  "serde",
  "serde_json",

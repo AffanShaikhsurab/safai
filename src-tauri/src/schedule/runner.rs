@@ -997,6 +997,7 @@ mod tests {
             note: String::new(),
             selected_by_default: true,
             dev: None,
+            git: None,
         }
     }
 
@@ -1012,6 +1013,7 @@ mod tests {
             }],
             scanned_roots: Vec::new(),
             warnings: Vec::new(),
+            kept_checkouts: Vec::new(),
         }
     }
 

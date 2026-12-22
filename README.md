@@ -45,6 +45,11 @@ sorted picture of what you can get back:
   outputs, editor/app data, temp files, downloaded models, and any other large
   folders — for *any* toolchain, not just a hard-coded few. Pick one drive or
   several; results are grouped by category and filterable by drive.
+- **🌿 Finished worktrees and spare clones** — coding agents leave a checkout
+  behind for every task. Safai finds them on every drive and offers only those it
+  can show lose nothing: no uncommitted or untracked files, no unpushed work, and
+  no ignored file (like `.env`) that exists only there. Everything else is listed
+  with the reason it was kept.
 - **🟢 Safety, built in** — every finding is tagged **Safe** (regenerates on its
   own), **Review**, or **Caution** (your data — never selected for you). Safe
   items are pre-selected; the risky stuff always needs your explicit yes.
@@ -248,6 +253,20 @@ Yes — safety is the whole point:
 
 ---
 
+### Keep a developer machine small (CLI)
+
+- `safai map` shows what fills each drive, by category. Files that package
+  managers hard-link into many projects are counted once.
+- `safai offload <project>` removes an unused project whose work is all on its
+  remote, and leaves a small folder with your ignored files (such as `.env`) and a
+  `RESTORE.cmd` that clones it back. It never commits or pushes for you: if
+  something isn't online yet, it says what and stops.
+- **Automation → Finished git worktrees** (off by default) removes worktrees that
+  are merged or pushed and unused for three days.
+
+Sizes are what a folder occupies on disk. If a file is hard-linked into another
+folder too (pnpm and uv do this), its space comes back only when both are gone.
+
 ## Use Safai with your coding agent
 
 You don't have to open the desktop app. Agents (Cursor, Claude Code, and similar)
@@ -299,9 +318,12 @@ Useful commands:
 safai roots
 safai detect-tools
 safai drive-info
+safai map [PATH]... [--top N] [--json]      # whole drive by category, read-only
 safai scan [--root PATH]... [--quick] [--progress]
-safai preview --ids id1,id2
+safai preview --ids id1,id2                 # or --category worktree / --rule … / --tier …
 safai delete --ids id1,id2 --token <confirm_token> --yes
+safai offload PATH... [--yes]               # without --yes: check only
+safai restore PATH
 ```
 
 ---

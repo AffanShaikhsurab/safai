@@ -2,6 +2,7 @@
 
 ## Categories (scan report)
 
+- `worktree` — leftover git worktrees and duplicate clones with nothing to lose
 - `packageCache` — uv, npm, pnpm, cargo registry, etc.
 - `editorStorage` — VS Code / Cursor workspace and global storage
 - `buildArtifact` — `node_modules`, `target`, `.next`, `dist`, …

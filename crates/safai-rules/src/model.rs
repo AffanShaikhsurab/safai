@@ -19,6 +19,7 @@ pub enum Category {
     Temp,          // %LOCALAPPDATA%\Temp, etc.
     Model,         // LM Studio / downloaded model files
     Browser,       // playwright browsers, etc.
+    Worktree,      // leftover git worktrees and duplicate clones
     Other,
 }
 
@@ -53,6 +54,43 @@ pub struct CleanupItem {
     /// worked on. `None` for every other finding.
     #[serde(default)]
     pub dev: Option<DevInfo>,
+    /// Present only for removable git checkouts (see `crate::worktrees`).
+    #[serde(default)]
+    pub git: Option<GitInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckoutKind {
+    /// A linked worktree: its branch lives on in the main repository.
+    Worktree,
+    /// A separate clone whose remote is also cloned elsewhere on this machine.
+    Clone,
+}
+
+/// Facts about a git checkout offered for removal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitInfo {
+    pub kind: CheckoutKind,
+    /// Main checkout (worktrees) or remote without credentials (clones).
+    pub repo: String,
+    /// `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// The work landed on the remote's default branch (squash merges count).
+    pub merged: bool,
+    /// Every commit in HEAD is on a remote.
+    pub pushed: bool,
+    pub last_active_secs: Option<u64>,
+}
+
+/// A leftover checkout Safai refuses to remove, and why.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptCheckout {
+    pub path: String,
+    pub branch: Option<String>,
+    pub reasons: Vec<String>,
 }
 
 /// Project context for a dev artifact (see `crate::dev`).
@@ -89,6 +127,9 @@ pub struct ScanReport {
     pub groups: Vec<CategoryGroup>,
     pub scanned_roots: Vec<String>,
     pub warnings: Vec<String>,
+    /// Worktrees and duplicate clones that still hold something unique.
+    #[serde(default)]
+    pub kept_checkouts: Vec<KeptCheckout>,
 }
 
 // -------------------------------------------------------------------------

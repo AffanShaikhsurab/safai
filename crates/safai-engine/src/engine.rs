@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::collections::HashMap;
 
+use safai_rules::worktrees;
 use safai_rules::{run_scan, CleanupItem, SafetyTier, ScanConfig, ScanEvent, ScanReport};
 
 use crate::delete::{DeleteEvent, DeletePlan, DeletePlanItem, DeleteReport};
@@ -71,21 +72,56 @@ pub fn drive_mount(path: &Path) -> String {
 /// Safai clean `D:\code\app\node_modules` without opening the whole drive up
 /// to deletion, and it is why this check lives in the shared engine rather
 /// than only in the Tauri command layer.
-pub fn deletion_allowed(item: &CleanupItem, roots: &[PathBuf]) -> bool {
+///
+/// Git checkouts are judged from scratch every time: an agent may have started
+/// working in one since the scan. `Err` says why the item must stay.
+pub fn check_deletion(item: &CleanupItem, roots: &[PathBuf]) -> Result<(), String> {
     let path = Path::new(&item.path);
-    if item.dev.is_some() {
-        return safai_rules::dev::revalidate(path).is_some();
+    if item.git.is_some() {
+        return worktrees::revalidate(path).map(|_| ());
     }
-    is_within_allowed(path, roots)
+    if item.dev.is_some() {
+        return match safai_rules::dev::revalidate(path) {
+            Some(_) => Ok(()),
+            None => Err("no longer looks like a project build/dependency folder".into()),
+        };
+    }
+    if is_within_allowed(path, roots) || safai_rules::rules::is_rule_path(&item.rule_id, path) {
+        Ok(())
+    } else {
+        Err("outside allowed roots".into())
+    }
 }
 
-/// Why [`deletion_allowed`] refused an item, for the UI/CLI.
-pub fn refusal_reason(item: &CleanupItem) -> &'static str {
-    if item.dev.is_some() {
-        "no longer looks like a project build/dependency folder"
-    } else {
-        "outside allowed roots"
+/// Remove a git checkout. The folder is renamed first: that fails if any
+/// program has something open inside it, so a checkout in use is left whole
+/// rather than half deleted.
+fn delete_checkout(path: &Path, to_recycle_bin: bool) -> DeleteOutcome {
+    let checkout = match worktrees::revalidate(path) {
+        Ok(c) => c,
+        Err(reason) => return DeleteOutcome::Error(reason),
+    };
+    if checkout.kind == worktrees::CheckoutType::Clone {
+        if let Err(reason) = crate::offload::verify_online(path) {
+            return DeleteOutcome::Error(reason);
+        }
     }
+    if to_recycle_bin {
+        // Keep git's record, so that restoring from the bin just works.
+        return delete_engine::delete_path(path, true);
+    }
+    let mut doomed = path.as_os_str().to_owned();
+    doomed.push(".safai-deleting");
+    let doomed = PathBuf::from(doomed);
+    if doomed.exists() {
+        return DeleteOutcome::Error(format!("{} already exists", doomed.display()));
+    }
+    if let Err(e) = std::fs::rename(path, &doomed) {
+        return DeleteOutcome::Error(format!("in use by another program ({e})"));
+    }
+    let outcome = delete_engine::delete_path(&doomed, false);
+    worktrees::forget(&checkout);
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -94,19 +130,37 @@ pub fn refusal_reason(item: &CleanupItem) -> &'static str {
 
 /// Build a [`ScanConfig`] from display roots (empty = the crate's defaults).
 ///
-/// Pattern rules hunt for project artifacts (`node_modules`, `target`, …),
-/// which live in dev folders — not across the whole profile + AppData — so the
-/// project roots come from the rules crate's bounded, targeted list.
+/// With no explicit roots this covers every fixed drive, like the desktop app:
+/// agents and developers put projects anywhere, so a list of likely folder
+/// names misses most of them. Explicit roots restrict the project walk too.
 pub fn build_scan_config(roots: &[String], discover_large_folders: bool) -> ScanConfig {
     let resolved: Vec<PathBuf> = if roots.is_empty() {
         safai_rules::default_roots()
     } else {
         roots.iter().map(PathBuf::from).collect()
     };
+    let drives = safai_rules::fixed_drive_roots();
+    let system = std::env::var_os("SystemDrive")
+        .and_then(|d| safai_rules::normalize_mount(&d.to_string_lossy()));
+    let data_drives: Vec<PathBuf> = drives
+        .iter()
+        .filter(|d| safai_rules::mount_key(d) != system)
+        .cloned()
+        .collect();
 
     ScanConfig {
+        project_scan_roots: match (roots.is_empty(), drives.is_empty()) {
+            (false, _) => resolved.clone(),
+            (true, false) => drives.clone(),
+            (true, true) => safai_rules::project_scan_roots(),
+        },
+        // Never the system drive's root: `C:\\Windows` is not a finding.
+        discovery_roots: if roots.is_empty() {
+            data_drives
+        } else {
+            Vec::new()
+        },
         roots: resolved,
-        project_scan_roots: safai_rules::project_scan_roots(),
         discover_large_folders,
         ..Default::default()
     }
@@ -136,12 +190,8 @@ pub fn preview_delete(
     for id in ids {
         match items.get(id) {
             Some(item) => {
-                let allowed = deletion_allowed(item, roots);
-                let reason = if allowed {
-                    None
-                } else {
-                    Some(refusal_reason(item).to_string())
-                };
+                let reason = check_deletion(item, roots).err();
+                let allowed = reason.is_none();
                 if allowed {
                     total_bytes = total_bytes.saturating_add(item.size_bytes);
                 } else {
@@ -253,12 +303,13 @@ pub fn delete_blocking(
         }
 
         // Guardrail: never delete outside an allowed root. Dev-project
-        // artifacts revalidate on disk instead (see `deletion_allowed`).
-        if !deletion_allowed(&item, roots) {
+        // artifacts and git checkouts revalidate on disk instead (see
+        // `check_deletion`).
+        if let Err(reason) = check_deletion(&item, roots) {
             sink(DeleteEvent::Skipped {
                 id: item.id.clone(),
                 path: item.path.clone(),
-                reason: refusal_reason(&item).to_string(),
+                reason,
             });
             skipped_paths.lock().unwrap().push(item.path.clone());
             continue;
@@ -315,7 +366,12 @@ pub fn delete_blocking(
                 Ok(()) => {}
             }
 
-            match delete_engine::delete_with_timeout(&path, to_recycle_bin) {
+            let outcome = if item.git.is_some() {
+                delete_checkout(&path, to_recycle_bin)
+            } else {
+                delete_engine::delete_path(&path, to_recycle_bin)
+            };
+            match outcome {
                 DeleteOutcome::Success => {
                     deleted_count.fetch_add(1, Ordering::Relaxed);
                     reclaimed_total.fetch_add(item.size_bytes, Ordering::Relaxed);
@@ -337,8 +393,10 @@ pub fn delete_blocking(
                     sink(DeleteEvent::Skipped {
                         id: item.id.clone(),
                         path: item.path.clone(),
-                        reason: "timed out after 30s (file may be locked by another program)"
-                            .to_string(),
+                        reason: format!(
+                            "the Recycle Bin did not finish within {}s; try permanent delete",
+                            delete_engine::RECYCLE_TIMEOUT.as_secs()
+                        ),
                     });
                     skipped_paths.lock().unwrap().push(item.path.clone());
                 }
@@ -385,6 +443,7 @@ mod tests {
             note: String::new(),
             selected_by_default: true,
             dev: None,
+            git: None,
         }
     }
 

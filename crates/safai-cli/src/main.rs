@@ -1,5 +1,6 @@
 //! Safai headless CLI — agent-facing scan/cleanup without the desktop UI.
 
+mod select;
 mod session;
 
 use std::path::PathBuf;
@@ -45,6 +46,38 @@ enum Commands {
         mount: Option<String>,
     },
 
+    /// Show what fills each drive, by category. Read-only.
+    Map {
+        /// Drives or folders (default: every fixed drive).
+        paths: Vec<PathBuf>,
+
+        /// Largest folders to list per category.
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+
+        /// JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Replace unused projects with a small stub that `restore` re-clones.
+    /// Only checks and reports unless --yes is given.
+    Offload {
+        /// Project folders.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+
+        /// Actually do it. Only pass after the user approved the check.
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Bring an offloaded project back.
+    Restore {
+        /// The offloaded project's folder.
+        path: PathBuf,
+    },
+
     /// Scan for reclaimable developer junk (JSON report; persists session).
     Scan {
         /// Scan root (repeatable). Empty = Safai defaults.
@@ -70,6 +103,18 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         ids: Vec<String>,
 
+        /// Select by rule id(s), e.g. `node-modules,git-worktree`.
+        #[arg(long, value_delimiter = ',')]
+        rule: Vec<String>,
+
+        /// Select by category (`worktree`, `buildArtifact`, `packageCache`, …).
+        #[arg(long, value_delimiter = ',')]
+        category: Vec<String>,
+
+        /// Select by safety tier (`safe`, `review`, `caution`).
+        #[arg(long, value_delimiter = ',')]
+        tier: Vec<String>,
+
         /// Session file (default: last scan).
         #[arg(long)]
         session: Option<PathBuf>,
@@ -77,7 +122,7 @@ enum Commands {
 
     /// Delete items from the last scan. Requires --token from preview and --yes.
     Delete {
-        /// Comma-separated item ids (must match the preview token).
+        /// Comma-separated item ids. Omit to delete exactly what was previewed.
         #[arg(long, value_delimiter = ',')]
         ids: Vec<String>,
 
@@ -119,14 +164,15 @@ fn main() -> ExitCode {
     }
 }
 
-struct CliError {
+#[derive(Debug)]
+pub(crate) struct CliError {
     message: String,
     code: String,
     exit: u8,
 }
 
 impl CliError {
-    fn new(code: &str, message: impl Into<String>, exit: u8) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>, exit: u8) -> Self {
         Self {
             message: message.into(),
             code: code.to_string(),
@@ -208,7 +254,15 @@ fn run(cli: Cli) -> Result<(), CliError> {
             let report = scan_blocking(&cfg, &cancel, &sink);
 
             let session_path = out.unwrap_or_else(default_session_path);
-            let session = ScanSession::from_report(report.clone(), &cfg.roots);
+            // Data-drive roots too: large folders found there are deletable,
+            // exactly as in the desktop app.
+            let allowed: Vec<PathBuf> = cfg
+                .roots
+                .iter()
+                .chain(&cfg.discovery_roots)
+                .cloned()
+                .collect();
+            let session = ScanSession::from_report(report.clone(), &allowed);
             save_session(&session_path, &session).map_err(|e| {
                 CliError::new("session_write", format!("failed to write session: {e}"), 2)
             })?;
@@ -224,14 +278,68 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 session_path: safai_engine::normalize_slashes(&session_path.to_string_lossy()),
             })?;
         }
-        Commands::Preview { ids, session } => {
-            if ids.is_empty() {
-                return Err(CliError::new(
-                    "missing_ids",
-                    "pass --ids with at least one item id from the last scan",
-                    2,
-                ));
+        Commands::Map { paths, top, json } => {
+            let roots = if paths.is_empty() {
+                safai_rules::fixed_drive_roots()
+            } else {
+                paths
+            };
+            let cancel = AtomicBool::new(false);
+            let reports: Vec<_> = roots
+                .iter()
+                .map(|r| safai_rules::usage::map_usage(r, &cancel))
+                .collect();
+            if json {
+                print_json(&reports)?;
+            } else {
+                for (root, report) in roots.iter().zip(&reports) {
+                    print_map(root, report, top);
+                }
             }
+        }
+        Commands::Offload { paths, yes } => {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Outcome {
+                path: String,
+                offloaded: bool,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                plan: Option<safai_engine::offload::OffloadPlan>,
+                #[serde(skip_serializing_if = "Vec::is_empty")]
+                blocked_by: Vec<String>,
+            }
+            let outcomes: Vec<Outcome> = paths
+                .iter()
+                .map(|p| {
+                    let path = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                    let result = if yes {
+                        safai_engine::offload::offload(&path)
+                    } else {
+                        safai_engine::offload::plan(&path)
+                    };
+                    Outcome {
+                        path: safai_engine::normalize_slashes(&path.to_string_lossy()),
+                        offloaded: yes && result.is_ok(),
+                        blocked_by: result.as_ref().err().cloned().unwrap_or_default(),
+                        plan: result.ok(),
+                    }
+                })
+                .collect();
+            print_json(&outcomes)?;
+        }
+        Commands::Restore { path } => {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            let manifest = safai_engine::offload::restore(&path)
+                .map_err(|e| CliError::new("restore_failed", e, 2))?;
+            print_json(&manifest)?;
+        }
+        Commands::Preview {
+            ids,
+            rule,
+            category,
+            tier,
+            session,
+        } => {
             let path = session.unwrap_or_else(default_session_path);
             let sess = load_session(&path).map_err(|e| {
                 CliError::new(
@@ -240,6 +348,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     2,
                 )
             })?;
+            let ids = select::resolve_ids(&sess, &ids, &rule, &category, &tier)?;
             let plan = preview_delete(&ids, &sess.items, &sess.allowed_roots);
             let token = save_preview_token(&sess, &ids, &plan);
             // Persist token into session file for delete verification.
@@ -277,13 +386,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     3,
                 ));
             }
-            if ids.is_empty() {
-                return Err(CliError::new(
-                    "missing_ids",
-                    "pass --ids with the same ids used in preview",
-                    2,
-                ));
-            }
             let path = session.unwrap_or_else(default_session_path);
             let mut sess = load_session(&path).map_err(|e| {
                 CliError::new(
@@ -292,6 +394,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     2,
                 )
             })?;
+            // The token is bound to the previewed set, so "the same again" is
+            // the only thing an empty list can mean.
+            let ids = if ids.is_empty() {
+                sess.pending_ids.clone()
+            } else {
+                ids
+            };
             if !verify_token(&sess, &ids, &token) {
                 return Err(CliError::new(
                     "invalid_token",
@@ -338,6 +447,42 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
             2,
         )),
     }
+}
+
+fn format_gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1024f64.powi(3))
+}
+
+fn print_map(root: &std::path::Path, report: &safai_rules::usage::UsageReport, top: usize) {
+    println!(
+        "{}  {} counted",
+        report.root,
+        format_gb(report.counted_bytes)
+    );
+    if root.parent().is_none() {
+        if let Some(info) = disk::drive_info_for(root, drive_mount(root)) {
+            let used = info.total_bytes.saturating_sub(info.free_bytes);
+            println!(
+                "    {} used, {} free, {} not counted (protected folders such as restore points, and file-system overhead)",
+                format_gb(used),
+                format_gb(info.free_bytes),
+                format_gb(used.saturating_sub(report.counted_bytes)),
+            );
+        }
+    }
+    for group in &report.groups {
+        println!("{:>10}  {}", format_gb(group.bytes), group.label);
+        // Folders under 0.1 GB are noise at this scale.
+        for folder in group
+            .folders
+            .iter()
+            .take(top)
+            .filter(|f| f.bytes >= 100 << 20)
+        {
+            println!("{:>22}  {}", format_gb(folder.bytes), folder.path);
+        }
+    }
+    println!();
 }
 
 fn resolve_drive_path(mount: Option<&str>) -> Result<PathBuf, CliError> {

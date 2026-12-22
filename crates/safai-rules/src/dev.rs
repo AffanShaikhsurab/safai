@@ -522,15 +522,24 @@ pub fn is_protected_location(path: &Path) -> bool {
         Some(p) => p,
         None => return true,
     };
+    let names: Vec<String> = parent
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
     let mut depth = 0usize;
-    for comp in parent.components() {
-        let Component::Normal(os) = comp else {
-            continue;
-        };
+    for (i, name) in names.iter().enumerate() {
         depth += 1;
-        let name = os.to_string_lossy();
         let low = name.to_ascii_lowercase();
-        if name.starts_with('.') || SKIP_ANYWHERE.contains(&low.as_str()) {
+        // Hidden folders are off limits, except the ones agents check projects
+        // out into (mirrors `worktrees::hidden_worktree_dirs`).
+        let at = |n: usize| names.get(i + n).map(String::as_str);
+        let holds_worktrees = low == ".worktrees"
+            || at(1) == Some("worktrees")
+            || (at(1) == Some("data") && at(2) == Some("worktrees"));
+        if (name.starts_with('.') && !holds_worktrees) || SKIP_ANYWHERE.contains(&low.as_str()) {
             return true;
         }
         if depth == 1 && SKIP_AT_ROOT.contains(&low.as_str()) {
@@ -653,24 +662,36 @@ pub struct DevArtifact {
     pub spec: &'static ArtifactSpec,
 }
 
-/// Walk `roots` in parallel and return every validated artifact.
+/// Everything one walk over the drives turns up.
+#[derive(Debug, Default)]
+pub struct Discovery {
+    pub artifacts: Vec<DevArtifact>,
+    /// Folders that directly contain a `.git` entry.
+    pub git_dirs: Vec<PathBuf>,
+    pub timed_out: bool,
+}
+
+/// Walk `roots` in parallel and return every validated artifact and every
+/// git checkout.
 ///
 /// Matched artifacts are never descended into, nor are system/app folders or
 /// hidden tool folders. Junctions and symlinks are never followed (the fast
 /// readdir reports them as non-directories). `dirs_seen` is bumped per folder
-/// for live progress. Returns `(artifacts, timed_out)`.
+/// for live progress. Of the hidden folders, only those that hold agent
+/// worktrees are entered.
 pub fn discover(
     roots: &[PathBuf],
     cancel: &AtomicBool,
     deadline: Option<Instant>,
     dirs_seen: &AtomicU64,
-) -> (Vec<DevArtifact>, bool) {
+) -> Discovery {
     struct Ctx<'a> {
         cancel: &'a AtomicBool,
         deadline: Option<Instant>,
         timed_out: AtomicBool,
         dirs_seen: &'a AtomicU64,
         found: Mutex<Vec<DevArtifact>>,
+        git_dirs: Mutex<Vec<PathBuf>>,
     }
 
     fn visit<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, depth: usize) {
@@ -684,12 +705,16 @@ pub fn discover(
         ctx.dirs_seen.fetch_add(1, Ordering::Relaxed);
 
         for entry in read_dir_fast(&dir) {
-            if !entry.is_dir {
-                continue;
-            }
             let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if name == ".git" {
+                ctx.git_dirs.lock().unwrap().push(dir.clone());
+                continue;
+            }
+            if !entry.is_dir {
+                continue;
+            }
             let child_depth = depth + 1;
 
             if is_artifact_name(name) {
@@ -707,7 +732,16 @@ pub fn discover(
                 }
             }
 
-            if child_depth >= MAX_DEPTH || skip_descent(&entry.path, name, child_depth) {
+            if child_depth >= MAX_DEPTH {
+                continue;
+            }
+            if name.starts_with('.') {
+                for wt in crate::worktrees::hidden_worktree_dirs(&entry.path) {
+                    s.spawn(move |s| visit(s, ctx, wt, child_depth + 1));
+                }
+                continue;
+            }
+            if skip_descent(&entry.path, name, child_depth) {
                 continue;
             }
             let child = entry.path;
@@ -721,6 +755,7 @@ pub fn discover(
         timed_out: AtomicBool::new(false),
         dirs_seen,
         found: Mutex::new(Vec::new()),
+        git_dirs: Mutex::new(Vec::new()),
     };
     rayon::scope(|s| {
         for root in roots {
@@ -734,7 +769,14 @@ pub fn discover(
     let mut out = ctx.found.into_inner().unwrap();
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out.dedup_by(|a, b| a.path == b.path);
-    (out, timed_out)
+    let mut git_dirs = ctx.git_dirs.into_inner().unwrap();
+    git_dirs.sort();
+    git_dirs.dedup();
+    Discovery {
+        artifacts: out,
+        git_dirs,
+        timed_out,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -766,7 +808,7 @@ const PROJECT_MANIFESTS: &[&str] = &[
     "stack.yaml",
 ];
 
-fn is_home_or_root(dir: &Path) -> bool {
+pub fn is_home_or_root(dir: &Path) -> bool {
     if dir.parent().is_none() {
         return true;
     }
@@ -914,10 +956,10 @@ fn mtime_secs(path: &Path) -> Option<u64> {
 /// Newest git activity: commits, checkouts, staging. `FETCH_HEAD` is ignored
 /// on purpose — editors auto-fetch in the background.
 fn newest_git_mtime(root: &Path) -> Option<u64> {
-    let git = root.join(".git");
-    if !git.is_dir() {
-        return None;
-    }
+    let git = match crate::worktrees::classify(root)?.kind {
+        crate::worktrees::CheckoutType::Linked { admin } => admin,
+        _ => root.join(".git"),
+    };
     ["HEAD", "index", "ORIG_HEAD", "COMMIT_EDITMSG", "logs/HEAD"]
         .iter()
         .filter_map(|f| mtime_secs(&git.join(f)))
@@ -1023,7 +1065,11 @@ mod tests {
     }
 
     fn found_names(root: &Path) -> Vec<String> {
-        let (found, timed_out) = discover(
+        let Discovery {
+            artifacts: found,
+            timed_out,
+            ..
+        } = discover(
             &[root.to_path_buf()],
             &AtomicBool::new(false),
             None,

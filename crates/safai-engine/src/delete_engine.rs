@@ -1,7 +1,7 @@
 //! Robust, parallel file deletion engine for Windows.
 //!
 //! This module addresses the "stuck at 0/12" bug by:
-//! 1. Running each deletion with a per-item timeout (no single item blocks forever)
+//! 1. Bounding Recycle Bin moves with a timeout (a hung shell call can't block forever)
 //! 2. Processing items in parallel (one stuck item doesn't block others)
 //! 3. Retrying transient sharing violations with exponential backoff
 //! 4. Handling read-only files (strip attribute, retry)
@@ -21,8 +21,8 @@ use std::time::Duration;
 // Configuration
 // ---------------------------------------------------------------------------
 
-/// Maximum time to wait for a single item's deletion before skipping it.
-const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the shell to move one item to the Recycle Bin.
+pub const RECYCLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Maximum retry attempts for transient lock errors.
 const MAX_RETRIES: u32 = 5;
@@ -44,31 +44,35 @@ pub enum DeleteOutcome {
     Timeout,
 }
 
-/// Delete a single path (file or directory) with timeout protection.
+/// Delete a single path (file or directory).
 ///
-/// If `to_recycle_bin` is true, uses the `trash` crate (IFileOperation COM).
-/// Otherwise uses our robust recursive removal with retries.
-///
-/// Returns within `DELETE_TIMEOUT` regardless of whether the underlying
-/// operation completes.
-pub fn delete_with_timeout(path: &Path, to_recycle_bin: bool) -> DeleteOutcome {
+/// * Recycle Bin: goes through the `trash` crate (IFileOperation COM) on its
+///   own thread, because a hung shell call can't be interrupted. We stop
+///   waiting after [`RECYCLE_TIMEOUT`].
+/// * Permanent: runs on the calling worker until it is done. It has no
+///   timeout on purpose. Removing a multi-gigabyte `node_modules` legitimately
+///   takes minutes, and abandoning it half way used to report "timed out" while
+///   leaving a partly deleted tree behind.
+pub fn delete_path(path: &Path, to_recycle_bin: bool) -> DeleteOutcome {
+    if !to_recycle_bin {
+        let result = if path.is_dir() {
+            remove_dir_all_robust(path)
+        } else {
+            remove_file_robust(path)
+        };
+        return match result {
+            Ok(()) => DeleteOutcome::Success,
+            Err(e) => DeleteOutcome::Error(format!("{e}")),
+        };
+    }
+
     let path_owned = path.to_path_buf();
     let (tx, rx) = mpsc::channel();
-
-    // Spawn a dedicated thread for this deletion so it can't block anyone else.
     thread::spawn(move || {
-        let result = if to_recycle_bin {
-            trash::delete(&path_owned).map_err(|e| format!("{e}"))
-        } else if path_owned.is_dir() {
-            remove_dir_all_robust(&path_owned).map_err(|e| format!("{e}"))
-        } else {
-            remove_file_robust(&path_owned).map_err(|e| format!("{e}"))
-        };
         // Send result back; ignore errors (receiver may have timed out).
-        let _ = tx.send(result);
+        let _ = tx.send(trash::delete(&path_owned).map_err(|e| format!("{e}")));
     });
-
-    match rx.recv_timeout(DELETE_TIMEOUT) {
+    match rx.recv_timeout(RECYCLE_TIMEOUT) {
         Ok(Ok(())) => DeleteOutcome::Success,
         Ok(Err(msg)) => DeleteOutcome::Error(msg),
         Err(mpsc::RecvTimeoutError::Timeout) => DeleteOutcome::Timeout,
@@ -124,41 +128,50 @@ pub fn remove_file_robust(path: &Path) -> io::Result<()> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Empty `dir`. Keeps going past entries that can't be removed (so one locked
+/// file doesn't strand gigabytes next to it) and returns the first error.
 fn remove_dir_contents_robust(dir: &Path) -> io::Result<()> {
-    let entries: Vec<_> = match fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
-        Err(e) => {
-            // If we can't read the directory at all, report it.
-            return Err(e);
-        }
-    };
+    use rayon::prelude::*;
 
-    for entry in entries {
-        let entry_path = entry.path();
-        let ft = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue, // Skip entries we can't classify
-        };
+    let mut first_err: Option<io::Error> = None;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
 
-        if ft.is_dir() {
-            // Check for reparse points (junctions, symlinks to dirs).
-            // These should be removed without recursing into them.
-            if is_reparse_point(&entry_path) {
-                // Remove the junction/symlink itself, don't follow it.
-                let _ = remove_dir_with_retry(&entry_path);
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        // Links come first: std reports a junction as `is_symlink`, not
+        // `is_dir`, and a directory link must go through RemoveDirectory.
+        // Neither call follows the link.
+        let result = if ft.is_symlink() || is_reparse_point(&path) {
+            if is_directory_entry(&path) {
+                remove_dir_with_retry(&path)
             } else {
-                // Regular directory: recurse.
-                remove_dir_contents_robust(&entry_path)?;
-                remove_dir_with_retry(&entry_path)?;
+                remove_file_with_retry(&path)
             }
+        } else if ft.is_dir() {
+            subdirs.push(path);
+            continue;
         } else {
-            // File or symlink-to-file.
-            let _ = remove_file_with_retry(&entry_path);
-            // Don't hard-fail on individual files — continue with the rest.
+            remove_file_with_retry(&path)
+        };
+        if let Err(e) = result {
+            first_err.get_or_insert(e);
         }
     }
 
-    Ok(())
+    let sub_err = subdirs
+        .par_iter()
+        .filter_map(|sub| {
+            remove_dir_contents_robust(sub)
+                .and_then(|()| remove_dir_with_retry(sub))
+                .err()
+        })
+        .reduce_with(|a, _| a);
+
+    match first_err.or(sub_err) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn remove_file_with_retry(path: &Path) -> io::Result<()> {
@@ -277,6 +290,22 @@ fn to_extended_length(path: &Path) -> PathBuf {
     }
 }
 
+/// Does the entry itself (not its target) carry the directory attribute?
+fn is_directory_entry(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_DIRECTORY = 0x10
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & 0x10 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        // POSIX removes symlinks to directories with unlink.
+        let _ = path;
+        false
+    }
+}
+
 /// Check if a path is a reparse point (junction, symlink, mount point) on Windows.
 fn is_reparse_point(path: &Path) -> bool {
     #[cfg(windows)]
@@ -367,4 +396,34 @@ pub fn friendly_error_message(code: i32, path: &str) -> String {
 #[allow(dead_code)]
 fn short_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+#[cfg(all(test, windows))]
+mod junction_tests {
+    use super::*;
+
+    /// pnpm fills `node_modules` with junctions. Deleting such a tree must
+    /// remove the links, succeed, and never touch what they point at.
+    #[test]
+    fn deletes_tree_containing_junctions_without_following_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("keep.txt"), b"keep").unwrap();
+        let nm = tmp.path().join("node_modules");
+        fs::create_dir_all(nm.join("a")).unwrap();
+        let link = nm.join("a").join("dep");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&store)
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+
+        remove_dir_all_robust(&nm).unwrap();
+
+        assert!(!nm.exists());
+        assert!(store.join("keep.txt").exists());
+    }
 }

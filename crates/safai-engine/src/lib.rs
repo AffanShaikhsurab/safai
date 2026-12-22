@@ -7,10 +7,11 @@ pub mod delete;
 pub mod delete_engine;
 pub mod disk;
 pub mod engine;
+pub mod offload;
 
 pub use delete::{DeleteEvent, DeletePlan, DeletePlanItem, DeleteReport};
 pub use disk::DriveInfo;
 pub use engine::{
-    build_scan_config, delete_blocking, deletion_allowed, drive_mount, is_within_allowed,
-    normalize_slashes, preview_delete, refusal_reason, scan_blocking,
+    build_scan_config, check_deletion, delete_blocking, drive_mount, is_within_allowed,
+    normalize_slashes, preview_delete, scan_blocking,
 };
